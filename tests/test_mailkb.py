@@ -12685,7 +12685,9 @@ class TestWeb(unittest.TestCase):
         # 없지만, 나중에 r 접두어가 빠질 수 있으니 함께 지킨다.
         # 서빙하는 JS 자산은 **목록에서** 가져온다 — 자산이 늘 때 여기를 빠뜨려
         # 조용히 커버리지가 새는 것을 막는다(유일한 인벤토리형 테스트다).
-        blobs = [("_CSS", self.web._CSS), ("report.CSS", report.CSS)]
+        from mailkb import galaxy
+        blobs = [("_CSS", self.web._CSS), ("report.CSS", report.CSS),
+                 ("galaxy.CSS", galaxy.CSS)]
         blobs += [(path, get()) for path, get in self.web._JS_ASSETS.items()]
         self.assertIn("/appwin.js", dict(blobs))
         for name, blob in blobs:
@@ -22605,6 +22607,175 @@ class TestMemo(unittest.TestCase):
             got = review.diagnose_thread(self.store, self.cfg, self.tid)
         self.assertNotIn("12월 둘째 주", got)
         self.assertEqual(review.diagnose_thread.last_dropped, 1)
+
+
+class TestGalaxy(unittest.TestCase):
+    """메일 은하(/stats/galaxy) — 통계에서 여는 '지난 메일 흐름 다시 보기'.
+
+    재미를 위한 화면이라 **새 판정을 만들지 않는다**: 혜성은 스레드 상세의 요청 칩과
+    같은 판정기(actions.classify_threads 의 REQUIRED)이고, 나머지는 메일 머리글뿐이다.
+    자료는 요청 때마다 DB 에서 만든다(저장 없음).
+    """
+
+    def setUp(self):
+        from mailkb import galaxy, web
+        self.galaxy, self.web = galaxy, web
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "t.sqlite", [ME], ["김도현"])
+        self.addCleanup(self.store.close)
+        self.cfg = Config(home=Path(self.tmp.name), my_addresses=[ME],
+                          my_names=["김도현"], ignore_senders=["noreply"],
+                          internal_domains=["corp.example"])
+
+        def rec(mid, sender, to, subject, when, cc=(), body="본문입니다.", reply_to=""):
+            return MailRecord(
+                message_id=f"<{mid}@t>", subject=subject,
+                sender_name=sender.split("@")[0], sender_addr=sender,
+                to=list(to), cc=list(cc), sent_on=when, body_text=body,
+                in_reply_to=f"<{reply_to}@t>" if reply_to else "",
+                references=[f"<{reply_to}@t>"] if reply_to else [])
+
+        self.store.ingest([
+            # kim: 나에게 직접 요청 → 혜성. 받는 사람 칸의 passer 는 스치기만 한다.
+            rec("g1", "kim@corp.example", [ME, "passer@corp.example"], "예산안 검토 요청",
+                "2026-07-01T09:00:00", body="김도현님, 예산안 검토 부탁드립니다. 금요일까지 회신 바랍니다."),
+            # 내가 lee 에게 — lee 는 내가 쓴 상대라 별이 된다
+            rec("g2", ME, ["lee@corp.example"], "일정 공유", "2026-07-02T10:00:00"),
+            # 다른 사람끼리, 나는 참조 — 제목을 싣지 않는다(한 줄 소식에 안 뜬다)
+            rec("g3", "kim@corp.example", ["lee@corp.example"], "둘만의 논의",
+                "2026-07-03T11:00:00", cc=[ME]),
+            # 자동 발송
+            rec("g4", "noreply@corp.example", [ME], "[CI] 빌드 성공", "2026-07-03T12:00:00"),
+            # 숨길 스레드
+            rec("g5", "oh@corp.example", [ME], "숨길 이야기", "2026-07-04T09:00:00",
+                body="김도현님 확인 부탁드립니다."),
+        ])
+        tid = self.store.db.execute(
+            "SELECT thread_id FROM messages WHERE message_id='<g5@t>'").fetchone()[0]
+        self.store.hide_thread(tid, True)
+
+    def _build(self, **kw):
+        kw.setdefault("today", "2026-07-06")
+        return self.galaxy.build(self.store, self.cfg, **kw)
+
+    def test_nodes_are_people_i_actually_exchanged_with(self):
+        d = self._build()
+        names = [n["n"] for n in d["nodes"]]
+        self.assertEqual(d["nodes"][0], {"n": "김도현"})            # 0번은 나
+        self.assertIn("kim", names)
+        self.assertIn("lee", names)
+        self.assertNotIn("passer", names)                          # 스친 주소는 별이 아니다
+        self.assertNotIn("oh", names)                              # 숨긴 스레드의 사람
+        self.assertEqual(d["nodes"][-1], {"n": "그 밖 1명", "oth": 1})
+        bot = next(n for n in d["nodes"] if n["n"] == "noreply")
+        self.assertEqual(bot["bot"], 1)
+        json.dumps(d)                                              # 그대로 JSON 으로 나간다
+
+    def test_mails_are_time_ordered_and_hidden_threads_are_left_out(self):
+        d = self._build()
+        self.assertEqual(len(d["mails"]), 4)                       # g5(숨김) 빠짐
+        mins = [m[0] for m in d["mails"]]
+        self.assertEqual(mins, sorted(mins))
+        self.assertEqual(mins[0], 0)
+        self.assertEqual(d["t0"], "2026-07-01T09:00")
+        kim = next(i for i, n in enumerate(d["nodes"]) if n["n"] == "kim")
+        lee = next(i for i, n in enumerate(d["nodes"]) if n["n"] == "lee")
+        g1, g2, g3, _ = d["mails"]
+        self.assertEqual((g1[1], g1[2][0]), (kim, 0))              # kim → 나
+        self.assertEqual((g2[1], g2[2]), (0, [lee]))               # 나 → lee
+        self.assertEqual((g3[1], g3[2], g3[3]), (kim, [lee], [0])) # 나는 참조
+        # 제목은 한 줄 소식에 뜨는 메일만(내가 보냈거나 나를 받는 사람으로) — 응답 크기
+        self.assertEqual(g1[4], "예산안 검토 요청")
+        self.assertEqual(g2[4], "일정 공유")
+        self.assertEqual(g3[4], "")
+        self.assertNotIn("숨길 이야기", json.dumps(d, ensure_ascii=False))
+
+    def test_comets_are_exactly_the_shared_classifier_required_set(self):
+        d = self._build()
+        want = {tid for tid, a in actions.classify_threads(self.store, self.cfg).items()
+                if a.level == actions.REQUIRED}
+        self.assertTrue(want)                                      # 픽스처가 요청을 담고 있다
+        self.assertEqual({w["tid"] for w in d["wait"]}, want)
+        w = d["wait"][0]
+        self.assertEqual(w["s"], "예산안 검토 요청")
+        self.assertEqual(w["d"], 5)                                # 07-01 → 07-06
+        self.assertEqual(w["m"], 0)                                # 첫 메일과 같은 시각
+        self.assertEqual(d["nodes"][w["p"]]["n"], "kim")
+        self.assertEqual(d["wait_more"], 0)
+
+    def test_window_is_anchored_on_the_last_mail_not_today(self):
+        # 통계와 같은 기준 — 며칠 동기화를 쉬었어도 빈 화면이 되지 않는다.
+        d = self._build(today="2027-01-01", days=7)
+        self.assertEqual(d["days"], 7)
+        self.assertEqual(len(d["mails"]), 4)
+
+    def test_days_outside_the_list_fall_back_to_auto(self):
+        self.assertEqual(self._build(days=5)["days"], 30)          # 적으면 가장 긴 30일
+        self.assertEqual(self._build(days=0)["days"], 30)
+        self.assertEqual(self._build(days=90)["days"], 90)
+        with mock.patch.object(self.galaxy, "AUTO_MAX", 2):        # 많으면 짧게 — 최소 7일
+            self.assertEqual(self._build()["days"], 7)
+
+    def test_cap_keeps_the_latest_and_says_so(self):
+        with mock.patch.object(self.galaxy, "MAX_MAILS", 2):
+            d = self._build()
+        self.assertEqual(d["cut"], 2)                              # 화면이 '최근 N통만'을 적는다
+        self.assertLessEqual(len(d["mails"]), 2)
+        self.assertEqual(self._build()["cut"], 0)
+
+    def test_empty_mailbox(self):
+        st = Store(Path(self.tmp.name) / "e.sqlite", [ME], ["김도현"])
+        self.addCleanup(st.close)
+        d = self.galaxy.build(st, self.cfg)
+        self.assertEqual((d["nodes"], d["mails"], d["wait"]), ([{"n": "김도현"}], [], []))
+
+    def test_page_is_a_wide_page_under_stats(self):
+        page = self.web.render_galaxy_page(self.cfg)
+        self.assertIn("id='gx-root'", page)
+        self.assertIn("data-src='/stats/galaxy/data'", page)
+        self.assertIn("data-back='/stats'", page)
+        self.assertIn("<script src='/galaxy.js'></script>", page)
+        self.assertIn("/appwin.js", page)                          # 창 수명 프로토콜
+        self.assertNotIn("/app.js", page)                          # 전폭 — SPA 아님
+        self.assertIn('<a href="/stats" class="active">통계</a>', page)   # 메뉴 칸을 따로 안 준다
+        self.assertNotIn(">은하<", self.web._NAV)
+        # CSP 가 인라인 스크립트를 막는다 — src 없는 <script> 는 죽은 코드다
+        self.assertIsNone(re.search(r"<script(?![^>]*\bsrc=)", page))
+
+    def test_stats_page_offers_the_replay_only_when_there_is_mail(self):
+        page = self.web.render_stats_page(self.store, self.cfg)
+        self.assertIn('<a class="replay" href="/stats/galaxy"', page)
+        st = Store(Path(self.tmp.name) / "e2.sqlite", [ME], ["김도현"])
+        self.addCleanup(st.close)
+        self.assertNotIn("/stats/galaxy", self.web.render_stats_page(st, self.cfg))
+
+    def test_routes_and_asset_are_wired(self):
+        self.assertIs(self.web._JS_ASSETS["/galaxy.js"](), self.galaxy.JS)
+        src = inspect.getsource(self.web._Handler.do_GET)
+        self.assertIn('path == "/stats/galaxy"', src)
+        self.assertIn('path == "/stats/galaxy/data"', src)
+        self.assertIn("galaxy.build(store, self.cfg", src)
+
+    def test_script_stays_inside_the_house(self):
+        js, css = self.galaxy.JS, self.galaxy.CSS
+        # 메일 제목·이름은 남이 쓴 글이다 — textContent 로만 넣는다
+        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+                       "eval(", "new Function", "http://", "https://", "localStorage"):
+            self.assertNotIn(banned, js, banned)
+        # 서버에 묻는 곳은 넷뿐 — 자료(data-src)·/latest·/syncmin·/autosync
+        self.assertEqual(set(re.findall(r"fetch\('([^'?]*)", js)),
+                         {"/latest", "/syncmin", "/autosync"})
+        self.assertEqual(js.count("fetch(root.dataset.src"), 1)
+        # 바뀌었을 때만 다시 받는다 — 주기적으로 자료 전체를 받던 시제품으로 돌아가지 않게
+        self.assertNotIn("setInterval(refresh", js)
+        self.assertNotIn("setInterval(load", js)
+        self.assertIn("webglcontextlost", js)                      # 조용히 죽지 않는다
+        self.assertIn("WebGL2 를 쓸 수 없습니다", js)
+        # CSS 는 raw 문자열이 아니다 — 백슬래시가 들어오면 8진수 함정(CLAUDE.md)
+        self.assertNotIn("\\", css)
+        self.assertNotIn("url(", css)
+        self.assertEqual(sorted({f"U+{ord(c):04X}" for c in css if 0x80 <= ord(c) <= 0x9F}), [])
 
 
 if __name__ == "__main__":

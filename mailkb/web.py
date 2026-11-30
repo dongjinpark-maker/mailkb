@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from . import (__version__, actions, config as cfgmod, memo as memo_mod,
+from . import (__version__, actions, config as cfgmod, galaxy, memo as memo_mod,
                promises, report, review, search as search_mod, terms, weekly)
 from .clean import (PRESERVED_MARK, QFOLD_CLOSE, QFOLD_OPEN, add_dark_colors,
                     hide_image_signatures, parse_preserved, preserved_label,
@@ -2381,6 +2381,20 @@ def render_stats_page(store, cfg) -> str:
                       skin=cfg.opt("web", "skin", default=_DEFAULT_SKIN))
 
 
+def render_galaxy_page(cfg) -> str:
+    """메일 은하(/stats/galaxy) — 통계에서 여는 전폭 화면. 자료는 화면이 따로 받는다.
+
+    서버는 빈 그릇만 낸다(DB 를 안 읽는다) — 자료는 /stats/galaxy/data 가 요청 때마다
+    만든다. 상단 메뉴에 칸을 주지 않고 '통계'를 켜 둔다: 매일 쓰는 화면이 아니라서다.
+    """
+    inner = ("<div id='gx-root' data-src='/stats/galaxy/data' data-fixed='1' "
+             "data-back='/stats' data-back-label='← 통계'></div>")
+    return _page_wide("메일 은하", inner, extra_css=galaxy.CSS,
+                      script_src="/galaxy.js", active="/stats",
+                      theme=cfg.opt("web", "theme", default="light"),
+                      skin=cfg.opt("web", "skin", default=_DEFAULT_SKIN))
+
+
 def _memo_new_form(quick: bool) -> str:
     """새 메모 입력 폼 — 새 메모 칸(m)과 /memo/new 화면이 같이 쓴다.
 
@@ -4399,6 +4413,7 @@ _JS_ASSETS = {
     "/appwin.js": lambda: _APPWIN_JS,     # 창 수명 — 모든 문서
     "/app.js": lambda: _APP_JS,           # SPA — 좌/우 셸 문서만
     "/report.js": lambda: report.REPORT_JS,   # 통계 전폭 페이지
+    "/galaxy.js": lambda: galaxy.JS,          # 메일 은하(통계 › 다시 보기) 전폭 페이지
 }
 
 
@@ -10794,6 +10809,26 @@ class _Handler(BaseHTTPRequestHandler):
                 # (2026-08-02) — 창은 절마다 고정이라 ?weeks= 는 무시한다.
                 # 구 북마크가 404 나지 않도록 파라미터는 조용히 버린다.
                 self._send_html(render_stats_page(store, self.cfg))
+                return
+            if path == "/stats/galaxy":
+                self._send_html(render_galaxy_page(self.cfg))
+                return
+            if path == "/stats/galaxy/data":
+                # 요청 때마다 DB 에서 만든다(저장하는 것이 없다). days 가 없거나
+                # 목록 밖이면 메일 양을 보고 고른다(galaxy.pick_days).
+                try:
+                    days = int((qs.get("days") or ["0"])[0])
+                except ValueError:
+                    days = 0
+                body = json.dumps(galaxy.build(store, self.cfg, days=days, today=today),
+                                  ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             title, inner, code, pane = route(store, self.cfg, path, qs, today)
             # 전체 페이지 모드의 진행 화면(리뷰·AI검색)은 meta refresh 로 자동 새로고침

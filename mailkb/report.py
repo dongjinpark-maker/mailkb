@@ -778,6 +778,8 @@ header.hero{margin-bottom:20px}
 h1{font-weight:800;letter-spacing:-.02em;text-wrap:balance}
 .meta{color:var(--muted);font-size:13px;margin-top:6px}
 .meta b{color:var(--ink2);font-weight:600}
+.hero .replay{display:inline-block;margin-top:8px;font-size:13px;font-weight:600}
+.hero .replay:hover{text-decoration:underline}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));
   gap:14px;margin-bottom:26px}
 .tile{background:var(--surface);border:1px solid var(--border);
@@ -1017,9 +1019,14 @@ def _stats_inner(inner: str, meta: str = "") -> str:
     검토 기간 선택 바는 없앴다 — 창은 섹션마다 고정이고 각자 화면에 적는다
     (모듈 상단 TREND_WEEKS/RECENT_WEEKS 주석 참조).
     """
+    # 다시 보기(메일 은하)는 메일이 있을 때만 — meta 가 비었다는 것은 빈 메일함이다.
+    replay = ('<a class="replay" href="/stats/galaxy" title="사람은 별, 메일은 빛줄기로 — '
+              '지난 메일의 흐름을 1~2분에 다시 봅니다">▶ 지난 메일 흐름 다시 보기</a>'
+              if meta else "")
     return f"""<header class="hero">
 <h1>통계 분석</h1>
 {meta}
+{replay}
 </header>
 {inner}
 """
