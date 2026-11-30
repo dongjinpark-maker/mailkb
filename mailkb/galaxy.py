@@ -17,6 +17,7 @@ MAX_MAILS 통까지이고 넘으면 최근 것만 싣되 그 사실을 화면에
 from __future__ import annotations
 
 import collections
+import zlib
 from datetime import date, datetime, timedelta
 
 from . import actions
@@ -24,7 +25,8 @@ from . import actions
 SPANS = (7, 14, 30, 90)     # 고를 수 있는 기간(일)
 AUTO_MAX = 3000             # 기간 자동 선택의 상한(통)
 MAX_MAILS = 20000           # 한 응답에 싣는 메일 상한
-TOP_PEOPLE = 48             # 별로 세우는 사람 수 — 나머지는 '그 밖 N명' 한 별
+TOP_PEOPLE = 48             # 이름을 달고 별로 서는 사람 수
+RIM_SLOTS = 64              # 테두리 자리 수 — 별이 못 된 사람은 주소로 정해지는 자리에 묶인다
 MAX_WAIT = 60               # 혜성 상한
 
 def _split(s: str) -> list[str]:
@@ -33,6 +35,11 @@ def _split(s: str) -> list[str]:
 
 def _dt(iso: str) -> datetime:
     return datetime.fromisoformat((iso or "")[:19])
+
+
+def _named(i, first_rim: int) -> int:
+    """이름 있는 별의 번호만 — 테두리 자리('그 밖 N명')와 모르는 주소는 0(이름을 안 붙인다)."""
+    return i if i and i < first_rim else 0
 
 
 def pick_days(store, end: datetime) -> int:
@@ -54,11 +61,19 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
     """은하 한 장의 자료. 그대로 JSON 으로 나간다.
 
     nodes  [0] 은 나. 그 뒤로 이 기간에 나와 오간 사람(나에게 썼거나 내가 쓴 상대)을
-           많이 오간 순으로 TOP_PEOPLE 명. 받는 사람 칸에만 스친 주소와 그 밖의
-           사람은 '그 밖 N명' 한 별로 묶는다.
-    mails  [분(첫 메일부터), 보낸 별, [받는 별], [참조 별], 제목] — 시각순.
+           많이 오간 순으로 TOP_PEOPLE 명. 거기 못 든 사람(꼬리)은 **테두리 자리**
+           (oth, 최대 RIM_SLOTS 개)에 흩는다 — 자리는 주소로 정해져 같은 사람은 늘
+           같은 곳에서 보낸다. 한 별에 모으면 한두 통씩 보낸 수백 명이 '가장 많이
+           보내는 한 사람'으로 보인다(2026-12-01). 받는 사람 칸에만 스친 주소는
+           나와 오간 사람이 아니라 세지도 그리지도 않는다.
+    mails  [분(첫 메일부터), 보낸 별, [받는 별], [참조 별], 제목(, 상대 이름)] — 시각순.
            제목은 화면 오른쪽 위 한 줄 소식에 뜨는 것(내가 보냈거나 나를 받는
-           사람으로 지목한 메일)만 싣는다 — 나머지는 빈 문자열(응답 크기).
+           사람으로 지목한 메일)만 싣는다 — 나머지는 빈 문자열(응답 크기). 그 메일의
+           상대가 테두리 자리면 이름을 여섯째 칸에 싣는다(자리 이름은 '그 밖 N명'이라
+           한 줄 소식에 쓸 수 없다). 받은 메일인데 받는 사람·참조 칸에 내 주소가
+           없으면(배포 목록·숨은 참조) 나를 참조 칸에 넣는다 — 내 메일함에 들어온
+           메일은 나에게 온 메일이다(통계의 '받은 메일'과 같은 기준).
+    obs    화면의 ?fps=1 계기에 찍는 관측값(별 수, 꼬리의 몫, 내 주소 없는 수신 등).
     wait   내 답을 기다리는 스레드 = 공통 판정기의 REQUIRED(최대 MAX_WAIT).
     links  같은 메일에 함께 나온 사람 쌍(배치용).
 
@@ -71,7 +86,8 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         "SELECT MAX(sent_on) FROM messages WHERE gone_at IS NULL").fetchone()[0]
     if not last:
         return {"nodes": [{"n": me}], "mails": [], "wait": [], "links": [],
-                "t0": "", "days": days or 30, "cut": 0, "wait_more": 0}
+                "t0": "", "days": days or 30, "cut": 0, "wait_more": 0,
+                "rim": RIM_SLOTS, "obs": {}}
     end = _dt(last)
     if days not in SPANS:
         days = pick_days(store, end)
@@ -86,7 +102,8 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
     rows = [r for r in reversed(rows[:MAX_MAILS]) if r["thread_id"] not in deny]
     mine = {a.lower() for a in cfg.my_addresses}
 
-    vol: collections.Counter = collections.Counter()
+    vol: collections.Counter = collections.Counter()   # 머리글에 나온 횟수(받는 사람 칸 포함)
+    ex: collections.Counter = collections.Counter()    # 나와 오간 통수 — 별을 뽑는 순위
     talked: set[str] = set()
     parsed = []
     for r in rows:
@@ -94,33 +111,54 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         to, cc = _split(r["to_addrs"]), _split(r["cc_addrs"])
         parsed.append((r, s, to, cc))
         if r["is_sent"]:
-            talked.update(a for a in to if a not in mine)
+            for a in to:
+                if a not in mine:
+                    talked.add(a)
+                    ex[a] += 1
         elif s and s not in mine:
             vol[s] += 1
+            ex[s] += 1
             talked.add(s)
         for a in to + cc:
             if a not in mine:
                 vol[a] += 1
-    ranked = [a for a, _ in vol.most_common()]
-    keep = [a for a in ranked if a in talked][:TOP_PEOPLE]
-    n_rest = len(ranked) - len(keep)
+    # 별은 **나와 오간 통수** 순으로 뽑는다. 머리글에 나온 횟수로 뽑으면, 참조가 많은
+    # 메일함에서는 참조 줄 단골이 자리를 차지하고 정작 많이 보내는 사람(받는 사람 칸에는
+    # 안 나오는 자동 발송 등)이 꼬리로 밀린다 — 가상 메일함에서 152통 보낸 주소가 꼬리,
+    # 12통 오간 사람이 별이었다(2026-12-01).
+    people = sorted(talked, key=lambda a: (-ex[a], -vol[a], a))
+    keep, tail = people[:TOP_PEOPLE], people[TOP_PEOPLE:]
     idx = {a: i + 1 for i, a in enumerate(keep)}
+    names: dict[str, str] = {}
+
+    def name_of(addr: str) -> str:
+        if addr not in names:
+            names[addr] = store.person_name(addr) or addr.split("@")[0]
+        return names[addr]
+
     nodes: list[dict] = [{"n": me}]
     for a in keep:
-        nodes.append({"n": store.person_name(a) or a.split("@")[0], "a": a,
+        nodes.append({"n": name_of(a), "a": a,
                       "bot": 1 if cfg.is_noise_sender_hard(a) else 0})
-    other = len(nodes) if n_rest else None
-    if n_rest:
-        nodes.append({"n": f"그 밖 {n_rest}명", "oth": 1})
+    # 꼬리 — 테두리 자리. crc32 는 실행마다 같다(hash() 는 프로세스마다 달라 자리가 튄다).
+    first_rim = len(nodes)
+    slot = {a: zlib.crc32(a.encode("utf-8")) % RIM_SLOTS for a in tail}
+    crowd = collections.Counter(slot.values())
+    at = {k: first_rim + i for i, k in enumerate(sorted(crowd))}
+    for k in sorted(crowd):
+        nodes.append({"n": f"그 밖 {crowd[k]}명", "oth": 1, "k": k, "c": crowd[k]})
+    for a, k in slot.items():
+        idx[a] = at[k]
 
     def node(addr: str, sent: bool = False):
         if sent or addr in mine:
             return 0
-        return idx.get(addr, other)
+        return idx.get(addr)                      # 나와 오간 적 없는 주소는 None — 안 그린다
 
     t_first = _dt(rows[0]["sent_on"]) if rows else end
     mails: list[list] = []
     pair: collections.Counter = collections.Counter()
+    n_recv = n_tail = n_noaddr = 0
     for r, s_addr, to_a, cc_a in parsed:
         s = node(s_addr, bool(r["is_sent"]))
         if s is None:
@@ -129,12 +167,23 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
               if x is not None and x != s]
         cc = [x for x in dict.fromkeys(node(a) for a in cc_a)
               if x is not None and x != s and x not in to]
+        if s != 0:
+            n_recv += 1
+            n_tail += s >= first_rim
+            if 0 not in to and 0 not in cc:       # 배포 목록·숨은 참조 — 그래도 나에게 온 메일
+                cc.append(0)
+                n_noaddr += 1
         if not to and not cc:
             continue
         shown = s == 0 or 0 in to                 # 한 줄 소식에 뜨는 메일만 제목을 싣는다
-        mails.append([int((_dt(r["sent_on"]) - t_first).total_seconds() // 60),
-                      s, to, cc, (r["subject"] or "")[:60] if shown else ""])
-        ppl = sorted({x for x in [s] + to + cc if x and x != other})[:8]
+        row = [int((_dt(r["sent_on"]) - t_first).total_seconds() // 60),
+               s, to, cc, (r["subject"] or "")[:60] if shown else ""]
+        if shown and s >= first_rim:
+            row.append(name_of(s_addr))
+        elif s == 0 and to and to[0] >= first_rim:
+            row.append(name_of(next(a for a in to_a if node(a) == to[0])))
+        mails.append(row)
+        ppl = sorted({x for x in [s] + to + cc if x and x < first_rim})[:8]
         for i, a in enumerate(ppl):
             for b in ppl[i + 1:]:
                 pair[(a, b)] += 1
@@ -164,7 +213,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         except ValueError:
             m = -1
         wait.append({"tid": tid, "s": (act.subject or "")[:60], "m": m, "d": _age(act),
-                     "p": node((act.sender_addr or "").lower()) or 0,
+                     "p": _named(node((act.sender_addr or "").lower()), first_rim),
                      "hot": 1 if (act.named or act.participated or act.kind == "decide") else 0})
 
     return {
@@ -172,6 +221,10 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         "links": [[a, b, w] for (a, b), w in pair.most_common(160) if w >= 2],
         "t0": t_first.isoformat(timespec="minutes"), "days": days,
         "cut": MAX_MAILS if cut else 0, "wait_more": max(0, len(req) - MAX_WAIT),
+        "rim": RIM_SLOTS,
+        # 관측값 — 남의 메일함에서 "별이 모자란가"를 추측하지 않고 이 숫자로 정한다.
+        "obs": {"stars": len(keep), "tail": len(tail), "tail_mails": n_tail, "recv": n_recv,
+                "noaddr": n_noaddr, "passers": len(set(vol) - talked)},
     }
 
 
@@ -236,6 +289,12 @@ CSS = """
   border: 2px solid #06070c; }
 #gx-root .gx-sel { flex: 0 0 auto; height: 30px; padding: 0 6px; border-radius: 7px; font-size: 12px;
   border: 1px solid rgba(255,255,255,.2); background: #141824; color: #e9edf5; cursor: pointer; }
+#gx-root .gx-tog { flex: 0 0 auto; height: 30px; padding: 0 10px; border-radius: 7px; font-size: 12px;
+  border: 1px solid rgba(255,255,255,.2); background: #141824; color: #c5cedd; cursor: pointer; white-space: nowrap; }
+#gx-root .gx-tog:hover { border-color: rgba(255,255,255,.4); color: #fff; background: #141824; }
+#gx-root .gx-tog[aria-pressed="true"] { border-color: #ffd98a; color: #ffd98a; background: rgba(255,217,138,.12); }
+#gx-root .gx-tog:focus-visible { outline: 2px solid #7fb2ff; outline-offset: 2px; }
+#gx-root .gx-lg.off { opacity: .35; text-decoration: line-through; }
 #gx-root .gx-tip { position: absolute; left: 0; top: 0; max-width: 360px; padding: 5px 9px;
   background: rgba(14,17,26,.92); border: 1px solid rgba(255,255,255,.16); border-radius: 6px;
   color: #eef2f8; font-size: 12px; pointer-events: none; white-space: nowrap; overflow: hidden;
@@ -262,6 +321,7 @@ CSS = """
   #gx-root .gx-date { font-size: 19px; }
   #gx-root .gx-ticker, #gx-root .gx-legend { display: none; }
   #gx-root .gx-bar { left: 10px; right: 10px; gap: 8px; }
+  #gx-root .gx-tog { padding: 0 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   #gx-root .gx-tk { animation: none; }
@@ -277,7 +337,7 @@ JS = r"""/* 메일 은하(/stats/galaxy) — WebGL2, 의존 없음.
  * CSP(script-src 'self', connect-src 'self') 아래에서 자산으로 돈다 — 인라인
  * 스크립트·외부 라이브러리·eval 이 없다. **메일 제목·이름은 textContent 로만 넣는다**
  * (남이 쓴 글이라 HTML 로 해석되는 자리에 넣으면 그대로 주입 통로다).
- * 화면 확인용 주소 인자: ?t=0..1(그 지점부터) · ?pause=1 · ?fps=1(프레임 계기).
+ * 화면 확인용 주소 인자: ?t=0..1(그 지점부터) · ?pause=1 · ?fps=1(프레임 계기) · ?mine=1(내 메일만).
  */
 (function () {
 'use strict';
@@ -310,7 +370,8 @@ if (root.dataset.back) {                       // 상단 메뉴에 칸이 없는
   hud.insertBefore(back, hDate);
 }
 var fpsBox = el('div', 'gx-fps'); fpsBox.hidden = QS.get('fps') !== '1';
-hud.appendChild(fpsBox);
+var obsBox = el('div', 'gx-fps'); obsBox.hidden = fpsBox.hidden;     // 자료의 관측값 — 한 번 받을 때마다 갱신
+hud.appendChild(fpsBox); hud.appendChild(obsBox);
 var legend = el('div', 'gx-legend');
 [['#ff9e5c', '나에게 온 메일'], ['#61d1ff', '내가 보낸 메일'],
  ['#b8a8ff', '다른 사람끼리 오간 메일'], ['#ff5a4a', '내 답을 기다리는 스레드']].forEach(function (it) {
@@ -337,7 +398,16 @@ var spanSel = el('select', 'gx-sel'); spanSel.id = 'gx-span'; spanSel.setAttribu
 [['7', '최근 7일'], ['14', '최근 14일'], ['30', '최근 30일'], ['90', '최근 90일']].forEach(function (o) {
   var op = el('option', null, o[1]); op.value = o[0]; spanSel.appendChild(op);
 });
-bar.appendChild(btn); bar.appendChild(track); bar.appendChild(speed); bar.appendChild(spanSel);
+// 내 메일만 — 남들끼리 오간 줄기를 끈다. 참조가 많은 메일함에서 내 흐름만 볼 때.
+var mineOnly = QS.get('mine') === '1';
+var mineBtn = el('button', 'gx-tog', '내 메일만'); mineBtn.type = 'button';
+mineBtn.title = '다른 사람끼리 오간 메일을 끄고 내가 보내고 받은 메일만 봅니다 (M)';
+function updMine() {
+  mineBtn.setAttribute('aria-pressed', mineOnly ? 'true' : 'false');
+  legend.childNodes[2].className = 'gx-lg' + (mineOnly ? ' off' : '');
+}
+bar.appendChild(btn); bar.appendChild(track); bar.appendChild(mineBtn); bar.appendChild(speed); bar.appendChild(spanSel);
+updMine();
 var err = el('div', 'gx-err'); err.hidden = true;
 [cv, labels, hud, ticker, legend, card, tip, bar, err].forEach(function (n) { root.appendChild(n); });
 
@@ -436,13 +506,15 @@ var EDGE_F = ['#version 300 es', 'precision mediump float;', 'in vec4 v_col; out
 var MAIL_V = ['#version 300 es',
   'layout(location=0) in float a_k;',                                      // 꼬리 번호
   'layout(location=1) in vec3 a_from; layout(location=2) in vec3 a_to;',
-  'layout(location=3) in vec4 a_tb;',                                      // 출발 시각, 휨, 종류, 참조
-  'uniform mat4 u_vp; uniform float u_time, u_dur, u_px, u_dpr, u_gain;',
+  'layout(location=3) in vec4 a_tb;',                                      // 출발 시각, 휨, 종류, 밝기
+  'uniform mat4 u_vp; uniform float u_time, u_dur, u_px, u_dpr; uniform vec2 u_gain;',   // 내 줄기, 남의 줄기
   'out vec4 v_col; out float v_core;',
   'void main(){',
   '  vec3 d = a_to - a_from; float L = length(d);',
+  '  float mine = a_tb.z<1.5 ? 1. : 0.;',                                  // 나에게 오거나 내가 보낸 줄기
+  '  float b = a_tb.w*(mine>.5 ? u_gain.x : u_gain.y);',
   '  float p = (u_time - a_tb.x)/u_dur - a_k*' + TRSP + '*min(1., 4.5/L);',
-  '  if(p<=0. || p>=1.){ gl_Position = vec4(2.,2.,2.,1.); gl_PointSize = 0.; v_col = vec4(0.); v_core = 0.; return; }',
+  '  if(b<=0. || p<=0. || p>=1.){ gl_Position = vec4(2.,2.,2.,1.); gl_PointSize = 0.; v_col = vec4(0.); v_core = 0.; return; }',
   '  float e = p*p*(3.-2.*p);',
   '  vec3 side = normalize(cross(d, vec3(0.,1.,0.)) + 1e-4);',
   '  float s = a_tb.y*2.-1.;',
@@ -452,10 +524,10 @@ var MAIL_V = ['#version 300 es',
   '  float tail = 1. - a_k/' + TRAIL + '.;',
   '  float fade = smoothstep(0.,.08,p)*smoothstep(1.,.92,p);',
   '  vec3 col = a_tb.z<.5 ? vec3(1.,.62,.36) : (a_tb.z<1.5 ? vec3(.38,.82,1.) : vec3(.72,.66,1.));',
-  '  float dim = mix(1.,.38,a_tb.w)*(a_tb.z>1.5 ? .6 : 1.);',
-  '  v_col = vec4(col, (a_k<.5 ? 1. : .55*tail*tail)*fade*dim*u_gain);',
-  '  v_core = a_k<.5 ? 1. : 0.;',
-  '  gl_PointSize = max(1.5*u_dpr, u_px*(a_k<.5 ? .42 : .2*tail+.05)*mix(1.,.75,a_tb.w)/cp.w);',
+  // 남의 줄기는 머리가 작고 흰 심이 옅고 꼬리가 가늘다 — 겹쳐도 내 줄기를 덮지 못한다.
+  '  v_col = vec4(col, (a_k<.5 ? 1. : mix(.45,.72,mine)*tail*tail)*fade*b);',
+  '  v_core = a_k<.5 ? mix(.3,1.,mine) : 0.;',
+  '  gl_PointSize = max(1.5*u_dpr, u_px*(a_k<.5 ? mix(.3,.5,mine) : mix(.15,.25,mine)*tail+.05)*mix(.8,1.,min(1.,a_tb.w))/cp.w);',
   '}'].join('\n');
 
 var COMET_V = ['#version 300 es',
@@ -591,26 +663,30 @@ function build(data) {
     if (m[1] !== 0 && rc.indexOf(0) >= 0) s.fromThem[m[1]]++;
     if (m[1] === 0) for (j = 0; j < rc.length; j++) s.toThem[rc[j]]++;
   }
+  var nR = n;                                      // 이름 있는 별의 끝 — 테두리 자리(oth)는 그 뒤에 모여 있다
+  for (i = 1; i < n; i++) if (nodes[i].oth) { nR = i; break; }
+  s.nR = nR;
   var wmax = 1;
-  for (i = 1; i < n; i++) if (!nodes[i].oth && vol[i] > wmax) wmax = vol[i];
+  for (i = 1; i < nR; i++) if (vol[i] > wmax) wmax = vol[i];
 
   // 배치 — 나와 많이 오간 사람일수록 가까이, 같은 메일에 자주 함께 나온 사람끼리 이웃
   var pos = new Float32Array(n * 3), R = new Float32Array(n), cs = new Float32Array(n * 4);
   var TINT = [[.76, .86, 1], [1, .94, .84], [1, .84, .72], [.84, .92, 1]];
   for (i = 1; i < n; i++) {
     var nd = nodes[i], w = Math.sqrt(Math.min(1, vol[i] / wmax));
-    R[i] = nd.oth ? 9.9 : nd.bot ? 8.3 + rnd() * 1.1 : 2.8 + 4.6 * (1 - w);
-    var a0 = rnd() * 6.2832;
+    // 테두리 자리는 서버가 준 번호(k)대로 바깥 고리에 고정 — 흐리고 작은 별, 배치 계산에서 뺀다.
+    R[i] = nd.oth ? 10.3 + (nd.k % 2) * .55 : nd.bot ? 8.3 + rnd() * 1.1 : 2.8 + 4.6 * (1 - w);
+    var a0 = nd.oth ? (nd.k + .5) / (data.rim || 64) * 6.2832 : rnd() * 6.2832;
     pos[i * 3] = Math.cos(a0) * R[i]; pos[i * 3 + 2] = Math.sin(a0) * R[i];
-    var t = nd.oth ? [.45, .45, .58] : nd.bot ? [.5, .56, .7] : TINT[i % 4];
-    cs.set([t[0], t[1], t[2], nd.oth ? .7 : nd.bot ? .5 : .62 + .8 * w], i * 4);
+    var t = nd.oth ? [.4, .42, .56] : nd.bot ? [.5, .56, .7] : TINT[i % 4];
+    cs.set([t[0], t[1], t[2], nd.oth ? .36 : nd.bot ? .5 : .62 + .8 * w], i * 4);
   }
   cs.set([1, .8, .42, 3.0], 0);
   var links = data.links || [], fx = new Float32Array(n), fz = new Float32Array(n);
   for (var it = 0; it < 360; it++) {
     var alpha = 1 - it / 360, dx, dz, d2, d, f;
     fx.fill(0); fz.fill(0);
-    for (i = 1; i < n; i++) for (j = i + 1; j < n; j++) {
+    for (i = 1; i < nR; i++) for (j = i + 1; j < nR; j++) {
       dx = pos[i * 3] - pos[j * 3]; dz = pos[i * 3 + 2] - pos[j * 3 + 2];
       d2 = Math.max(.05, dx * dx + dz * dz); f = 1.3 / d2; d = Math.sqrt(d2);
       fx[i] += dx / d * f; fz[i] += dz / d * f; fx[j] -= dx / d * f; fz[j] -= dz / d * f;
@@ -621,7 +697,7 @@ function build(data) {
       d = Math.sqrt(dx * dx + dz * dz) || 1e-3; f = .018 * Math.min(8, links[li][2]) * (d - 1.3);
       fx[i] += dx / d * f; fz[i] += dz / d * f; fx[j] -= dx / d * f; fz[j] -= dz / d * f;
     }
-    for (i = 1; i < n; i++) {
+    for (i = 1; i < nR; i++) {
       d = Math.sqrt(pos[i * 3] * pos[i * 3] + pos[i * 3 + 2] * pos[i * 3 + 2]) || 1e-3;
       f = (R[i] - d) * .3;
       fx[i] += pos[i * 3] / d * f; fz[i] += pos[i * 3 + 2] / d * f;
@@ -644,7 +720,9 @@ function build(data) {
   // 별·선이 한 통에 반짝이는 세기. 초당 5통까지는 그대로, 그 위로는 반비례 — 안 줄이면
   // 큰 메일함에서 가운데가 하얗게 타고 모든 이름표가 켜진 채로 남는다(1만 6천 통 실측).
   s.kick = Math.min(1, 5 / (M / s.DUR || 1));
-  var capTo = M > 3000 ? 4 : 8, capCc = M > 3000 ? 2 : 6;
+  // 한 통이 내는 줄기 수의 상한. capTo·capCc 는 내가 보낸 메일, capOth 는 남이 보낸
+  // 메일에서 **나 말고 다른 사람에게** 가는 줄기 — 나에게 오는 줄기는 상한 밖이다.
+  var capTo = M > 3000 ? 4 : 8, capCc = M > 3000 ? 2 : 6, capOth = M > 3000 ? 2 : 4;
   s.wT = new Float32Array(M); s.mm = new Float32Array(M);
   for (i = 0; i < M; i++) {
     s.mm[i] = mails[i][0];
@@ -677,7 +755,7 @@ function build(data) {
     if (emap[key] != null) return;
     emap[key] = edges.length; edges.push([a, b, wt]);
   }
-  for (i = 1; i < n; i++) if (vol[i] > 0) addEdge(0, i, .012 + .04 * Math.sqrt(Math.min(1, vol[i] / wmax)));
+  for (i = 1; i < nR; i++) if (vol[i] > 0) addEdge(0, i, .012 + .04 * Math.sqrt(Math.min(1, vol[i] / wmax)));
   for (i = 0; i < links.length; i++) addEdge(links[i][0], links[i][1], .008 + .006 * Math.min(6, links[i][2]));
   var E = edges.length, epos = new Float32Array(E * 6);
   for (i = 0; i < E; i++) {
@@ -687,24 +765,51 @@ function build(data) {
   s.edges = edges; s.emap = emap; s.E = E;
   s.heat = new Float32Array(E); s.ecol = new Float32Array(E * 8);
 
-  // 메일 — 받는 사람마다 빛줄기 하나(인스턴스), 꼬리는 셰이더가 그린다
-  var inst = [], t0s = [];
+  // 메일 — 받는 사람마다 빛줄기 하나(인스턴스), 꼬리는 셰이더가 그린다.
+  // 이 그림의 주인공은 **내 메일**이다. 나에게 오는 줄기는 한 통에 꼭 하나, 맨 먼저
+  // 떠나고 상한에 잘리지 않는다(예전에는 참조 줄 뒤쪽에 있으면 잘려서 안 그려졌다).
+  // 남들끼리의 줄기는 한 통에 capOth 개까지이고, 줄기가 많은 통일수록 하나하나를
+  // 어둡게 한다 — 참조 12명짜리 한 통이 내 줄기 하나를 12배로 덮지 않게.
+  var rowsI = [], nDirect = 0;
+  s.nMine = 0; s.nOth = 0;
+  function put(from, to, tt, kind, b) {
+    rowsI.push([pos[from * 3], pos[from * 3 + 1], pos[from * 3 + 2], pos[to * 3], pos[to * 3 + 1], pos[to * 3 + 2],
+                tt, rnd(), kind, b]);
+    if (kind === 2) s.nOth++; else s.nMine++;
+  }
   for (i = 0; i < M; i++) {
     m = mails[i];
-    var from = m[1], c = 0;
-    for (var pass = 0; pass < 2; pass++) {
-      var list = m[2 + pass];
-      for (j = 0; j < list.length && j < (pass ? capCc : capTo); j++) {
-        var to = list[j];
-        if (to === from) continue;
-        var tt = s.wT[i] + c * .035; c++;
-        inst.push(pos[from * 3], pos[from * 3 + 1], pos[from * 3 + 2], pos[to * 3], pos[to * 3 + 1], pos[to * 3 + 2],
-                  tt, rnd(), to === 0 ? 0 : from === 0 ? 1 : 2, pass);
-        t0s.push(tt);
+    var from = m[1], c = 0, pass, list;
+    if (from === 0) {                              // 내가 보낸 메일 — 받는 사람마다
+      nDirect++;
+      for (pass = 0; pass < 2; pass++) {
+        list = m[2 + pass];
+        for (j = 0; j < list.length && j < (pass ? capCc : capTo); j++) {
+          if (list[j] !== 0) put(0, list[j], s.wT[i] + (c++) * .035, 1, pass ? .5 : 1);
+        }
+      }
+      continue;
+    }
+    var meTo = m[2].indexOf(0) >= 0, meCc = !meTo && m[3].indexOf(0) >= 0;
+    if (meTo) nDirect++;
+    if (meTo || meCc) put(from, 0, s.wT[i] + (c++) * .035, 0, meTo ? 1 : .6);
+    var oth = [];
+    for (pass = 0; pass < 2; pass++) {
+      list = m[2 + pass];
+      for (j = 0; j < list.length && oth.length < capOth; j++) {
+        if (list[j] !== 0 && list[j] !== from && list[j] < nR) oth.push([list[j], pass]);   // 테두리로 가는 남의 줄기는 안 그린다
       }
     }
+    var share = 1 / Math.sqrt(Math.max(1, oth.length * .5));
+    for (j = 0; j < oth.length; j++) put(from, oth[j][0], s.wT[i] + (c++) * .035, 2, (oth[j][1] ? .3 : .62) * share);
   }
-  s.instN = t0s.length; s.instT0 = new Float32Array(t0s);
+  // 출발 시각순 — draw() 가 '지금 날고 있는 구간'을 이분 탐색으로 고른다.
+  rowsI.sort(function (a, b) { return a[6] - b[6]; });
+  var inst = new Float32Array(rowsI.length * 10);
+  s.instN = rowsI.length; s.instT0 = new Float32Array(s.instN);
+  for (i = 0; i < s.instN; i++) { inst.set(rowsI[i], i * 10); s.instT0[i] = rowsI[i][6]; }
+  // 내 줄기는 남의 줄기만큼 어둡게 하지 않는다 — 몰리는 메일함에서도 제 밝기로 보여야 한다.
+  s.gainMe = Math.max(.7, Math.min(1, 14 / (nDirect / s.DUR || 1)));
 
   // 혜성 — 내 답을 기다리는 스레드. 오래 묵을수록 붉고, 나에게 가깝다
   var waits = data.wait || [], cm = new Float32Array(waits.length * 8);
@@ -731,7 +836,7 @@ function build(data) {
   s.ecolBuf = B(s.ecol, gl.DYNAMIC_DRAW); attr(1, 4, 16, 0);
   s.mailVao = gl.createVertexArray(); gl.bindVertexArray(s.mailVao);
   gl.bindBuffer(gl.ARRAY_BUFFER, G.kBuf); attr(0, 1, 4, 0);
-  s.instBuf = B(new Float32Array(inst)); attr(1, 3, 40, 0, 1); attr(2, 3, 40, 12, 1); attr(3, 4, 40, 24, 1);
+  s.instBuf = B(inst); attr(1, 3, 40, 0, 1); attr(2, 3, 40, 12, 1); attr(3, 4, 40, 24, 1);
   s.cometVao = gl.createVertexArray(); gl.bindVertexArray(s.cometVao);
   gl.bindBuffer(gl.ARRAY_BUFFER, G.kBuf); attr(0, 1, 4, 0);
   B(cm); attr(1, 4, 32, 0, 1); attr(2, 4, 32, 16, 1);
@@ -768,6 +873,10 @@ function build(data) {
     left = endT; s.dayT.push(endT);
   }
 
+  var ob = data.obs || {};
+  obsBox.textContent = ob.recv ? '별 ' + ob.stars + ' · 테두리 ' + (n - nR) + '자리에 ' + ob.tail + '명, 받은 메일의 ' +
+    Math.round(ob.tail_mails / ob.recv * 100) + '%(' + ob.tail_mails + '통) · 내 주소 없는 수신 ' + ob.noaddr +
+    '통 · 안 그린 주소 ' + ob.passers + '개' : '';
   S = s;
   T = 0; pSend = 0; pLand = 0; ended = false; sel = null; hover = null;
   card.hidden = true; ticker.textContent = '';
@@ -852,27 +961,31 @@ function updBtn() {
 function name(i) { return i === 0 ? '나' : D.nodes[i].n; }
 function tick(m) {
   var who = el('b', null), line = el('div', 'gx-tk' + (m[1] === 0 ? ' out' : ''));
-  if (m[1] === 0) who.textContent = '나 → ' + (m[2].length ? name(m[2][0]) + (m[2].length > 1 ? ' 외 ' + (m[2].length - 1) : '') : '');
-  else who.textContent = name(m[1]) + ' → 나';
+  // 상대가 테두리 자리면 자리 이름('그 밖 N명') 대신 서버가 실어 준 그 사람 이름(m[5])
+  if (m[1] === 0) who.textContent = '나 → ' + (m[2].length ? (m[2][0] >= S.nR && m[5] ? m[5] : name(m[2][0])) + (m[2].length > 1 ? ' 외 ' + (m[2].length - 1) : '') : '');
+  else who.textContent = (m[1] >= S.nR && m[5] ? m[5] : name(m[1])) + ' → 나';
   line.appendChild(who); line.appendChild(el('span', null, m[4] || '(제목 없음)'));
   ticker.insertBefore(line, ticker.firstChild);
   while (ticker.childNodes.length > 5) ticker.removeChild(ticker.lastChild);
 }
+/* 별과 선이 반짝이는 몫도 줄기와 같은 급으로 나눈다. 나를 거치지 않는 쪽(남이 남에게
+   보낸 줄기의 끝 별, 남들 사이의 선)은 OTH 만큼만 — '내 메일만'이면 0 이다. */
+var OTH = .3;
 function fire(i) {
   var m = D.mails[i], s = m[1], j, e;
-  var k = S.kick;
-  S.glow[s] = Math.min(2, S.glow[s] + .7 * k);
+  var k = S.kick, ko = mineOnly ? 0 : OTH;
+  S.glow[s] = Math.min(2, S.glow[s] + .7 * k * (s === 0 || m[2].indexOf(0) >= 0 ? 1 : .5));
   for (var pass = 0; pass < 2; pass++) for (j = 0; j < m[2 + pass].length; j++) {
     var r = m[2 + pass][j];
     e = S.emap[s < r ? s * 4096 + r : r * 4096 + s];
-    if (e != null) S.heat[e] = Math.min(1.5, S.heat[e] + (pass ? .3 : .8) * k);
+    if (e != null) S.heat[e] = Math.min(1.5, S.heat[e] + (pass ? .3 : .8) * k * (s === 0 || r === 0 ? 1 : ko));
   }
   if ((s === 0 || m[2].indexOf(0) >= 0) && clock - lastTick > .45) { lastTick = clock; tick(m); }
 }
 function land(i) {
-  var m = D.mails[i], j, k = S.kick;
-  for (j = 0; j < m[2].length; j++) S.glow[m[2][j]] = Math.min(2, S.glow[m[2][j]] + .55 * k);
-  for (j = 0; j < m[3].length; j++) S.glow[m[3][j]] = Math.min(2, S.glow[m[3][j]] + .2 * k);
+  var m = D.mails[i], j, r, k = S.kick, ko = m[1] === 0 ? 1 : mineOnly ? 0 : OTH;
+  for (j = 0; j < m[2].length; j++) { r = m[2][j]; S.glow[r] = Math.min(2, S.glow[r] + .55 * k * (r === 0 ? 1 : ko)); }
+  for (j = 0; j < m[3].length; j++) { r = m[3][j]; S.glow[r] = Math.min(2, S.glow[r] + .2 * k * (r === 0 ? 1 : ko)); }
 }
 
 // ───────────────────────────────────────────────────────────── 고르기
@@ -899,7 +1012,6 @@ function describe(h) {
   if (h.k === 'n') {
     if (h.i === 0) return name(0) === '나' ? D.nodes[0].n + ' (나)' : D.nodes[0].n;
     var nd = D.nodes[h.i];
-    if (nd.oth) return nd.n;
     return nd.n + ' · 받은 메일 ' + S.fromThem[h.i] + ' · 보낸 메일 ' + S.toThem[h.i];
   }
   var w = S.comets[h.i].d;
@@ -919,7 +1031,8 @@ function select(h) {
       card.appendChild(el('div', 'gx-cl', '이 기간에 받은 메일 ' + S.recvAt[S.M] + '통 · 보낸 메일 ' + S.sentAt[S.M] + '통'));
       card.appendChild(el('div', 'gx-cl', '내 답을 기다리는 스레드 ' + (S.comets.length + (D.wait_more || 0)) + '개'));
     } else if (nd.oth) {
-      card.appendChild(el('div', 'gx-cl', '메일이 적어 한 별로 묶은 사람들입니다.'));
+      card.appendChild(el('div', 'gx-cl', '메일이 적어 이 자리에 묶은 ' + nd.c + '명입니다.'));
+      card.appendChild(el('div', 'gx-cl', '이 기간에 받은 메일 ' + S.fromThem[h.i] + '통 · 내가 보낸 메일 ' + S.toThem[h.i] + '통'));
     } else {
       card.appendChild(el('div', 'gx-cl', '이 기간에 이 사람에게서 받은 메일 ' + S.fromThem[h.i] + '통'));
       card.appendChild(el('div', 'gx-cl', '내가 이 사람에게 보낸 메일 ' + S.toThem[h.i] + '통'));
@@ -955,7 +1068,8 @@ function frame(now) {
   if (!fpsT) { fpsT = now; fpsBox.textContent = '재는 중…'; return; }
   if (now - fpsT >= 1000) {
     fpsBox.textContent = '화면 ' + Math.round(fpsN * 1000 / (now - fpsT)) + '장/초 · 그리기 ' +
-      (fpsMs / fpsN).toFixed(1) + 'ms · 날고 있는 줄기 ' + flying + ' · 메일 ' + S.M;
+      (fpsMs / fpsN).toFixed(1) + 'ms · 날고 있는 줄기 ' + flying + ' · 메일 ' + S.M +
+      ' · 줄기 내 것 ' + S.nMine + ' / 남 ' + S.nOth;
     fpsN = 0; fpsMs = 0; fpsT = now;
   }
 }
@@ -1020,7 +1134,8 @@ function draw(now) {
     var cnt = lower(s.instT0, s.instN, T) - first;
     flying = Math.max(0, cnt);
     if (cnt > 0) {
-      common(G.mail); gl.uniform1f(G.mail.u.u_dur, FLIGHT); gl.uniform1f(G.mail.u.u_gain, s.gain);
+      common(G.mail); gl.uniform1f(G.mail.u.u_dur, FLIGHT);
+      gl.uniform2f(G.mail.u.u_gain, s.gainMe, mineOnly ? 0 : s.gain);
       gl.bindVertexArray(s.mailVao); gl.bindBuffer(gl.ARRAY_BUFFER, s.instBuf);
       var off = first * 40;
       gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, off);
@@ -1036,7 +1151,7 @@ function draw(now) {
 
   // 이름표
   for (i = 0; i < n; i++) {
-    var op = Math.max(s.always[i] ? .92 : 0, Math.min(1, s.glow[i] * 1.6));
+    var op = i >= s.nR ? 0 : Math.max(s.always[i] ? .92 : 0, Math.min(1, s.glow[i] * 1.6));   // 테두리 자리는 이름표가 없다
     if (sel && sel.k === 'n' && sel.i === i) op = 1;
     var vis = op > .03 && proj(s.pos[i * 3], s.pos[i * 3 + 1], s.pos[i * 3 + 2]);
     if (!vis) { if (s.lbOp[i] !== 0) { s.lb[i].style.opacity = '0'; s.lbOp[i] = 0; } continue; }
@@ -1109,6 +1224,8 @@ btn.addEventListener('click', toggle);
 rng.addEventListener('input', function () { if (S) { seek(rng.value / 1000 * S.DUR); updBtn(); } });
 speed.addEventListener('change', function () { rate = parseFloat(speed.value) || 1; });
 spanSel.addEventListener('change', function () { load(parseInt(spanSel.value, 10) || 30); });
+function toggleMine() { mineOnly = !mineOnly; updMine(); lastMove = clock; }
+mineBtn.addEventListener('click', toggleMine);
 root.addEventListener('keydown', function (e) {
   var tag = e.target && e.target.tagName;
   if (tag === 'SELECT' || tag === 'INPUT' || tag === 'BUTTON' || tag === 'A' || !S) return;
@@ -1118,7 +1235,8 @@ root.addEventListener('keydown', function (e) {
     var k = lower(S.dayT, S.dayT.length, T + 1e-3);
     seek(e.key === 'ArrowRight' ? S.dayT[Math.min(S.dayT.length - 1, k)] : S.dayT[Math.max(0, k - 2)]);
     updBtn();
-  } else if (e.key === 'Escape') select(null);
+  } else if (e.code === 'KeyM' || e.key === 'm' || e.key === 'M') toggleMine();   // code: 한글 입력 상태에서도
+  else if (e.key === 'Escape') select(null);
 });
 cv.addEventListener('webglcontextlost', function (e) {
   e.preventDefault(); S = null;

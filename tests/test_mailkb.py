@@ -22667,7 +22667,9 @@ class TestGalaxy(unittest.TestCase):
         self.assertIn("lee", names)
         self.assertNotIn("passer", names)                          # 스친 주소는 별이 아니다
         self.assertNotIn("oh", names)                              # 숨긴 스레드의 사람
-        self.assertEqual(d["nodes"][-1], {"n": "그 밖 1명", "oth": 1})
+        # 스친 주소는 세지도 그리지도 않는다 — 예전에는 '그 밖 N명' 한 별에 넣어 사람 수를 부풀렸다
+        self.assertFalse([n for n in d["nodes"] if n.get("oth")])
+        self.assertEqual(d["obs"]["passers"], 1)
         bot = next(n for n in d["nodes"] if n["n"] == "noreply")
         self.assertEqual(bot["bot"], 1)
         json.dumps(d)                                              # 그대로 JSON 으로 나간다
@@ -22756,6 +22758,96 @@ class TestGalaxy(unittest.TestCase):
         self.assertIn('path == "/stats/galaxy"', src)
         self.assertIn('path == "/stats/galaxy/data"', src)
         self.assertIn("galaxy.build(store, self.cfg", src)
+
+    def test_the_tail_is_scattered_over_the_rim_not_piled_on_one_star(self):
+        """별이 못 된 사람(꼬리)은 한 별이 아니라 테두리 자리에 흩는다(2026-12-01).
+
+        실제 메일함에서 '그 밖 4000명' 한 별이 가장 많이 보내는 사람처럼 보였다. 한두
+        통씩 보낸 수백 명을 한 점에 모은 탓이다 — 별 수를 늘려도 안 풀린다(가상 메일함
+        에서 48 → 150명에 43% → 28%). 예외는 예외로 보이게: 자리는 주소로 정해지고
+        (같은 사람은 늘 같은 곳), 어느 자리도 이름 있는 별만큼 크지 않다.
+        """
+        import zlib
+        tail = [f"far{i:02d}@corp.example" for i in range(9)]
+        self.store.ingest([MailRecord(
+            message_id=f"<t{i}@t>", subject=f"꼬리 {i}", sender_name=f"먼사람{i}",
+            sender_addr=a, to=[ME], cc=[], sent_on=f"2026-07-05T10:{i:02d}:00",
+            body_text="알려드립니다.") for i, a in enumerate(tail)])
+        with mock.patch.object(self.galaxy, "TOP_PEOPLE", 3), \
+                mock.patch.object(self.galaxy, "RIM_SLOTS", 4):
+            d = self._build()
+        named = [n for n in d["nodes"][1:] if not n.get("oth")]
+        rim = [n for n in d["nodes"] if n.get("oth")]
+        self.assertEqual(len(named), 3)
+        self.assertEqual(d["nodes"][-len(rim):], rim)              # 테두리 자리는 목록 맨 뒤
+        self.assertGreater(len(rim), 1)                            # 한 별이 아니다
+        self.assertLessEqual(len(rim), 4)
+        self.assertEqual(d["rim"], 4)
+        n_tail = d["obs"]["tail"]
+        self.assertEqual(sum(n["c"] for n in rim), n_tail)         # 사람 수는 실제 보낸 사람만
+        self.assertEqual([n["n"] for n in rim], [f"그 밖 {n['c']}명" for n in rim])
+        self.assertEqual([n["k"] for n in rim], sorted(n["k"] for n in rim))
+        self.assertFalse([n for n in rim if "a" in n])             # 주소를 싣지 않는다
+        # 같은 사람은 늘 같은 자리 — 주소로 정한다(실행마다 달라지는 hash() 가 아니다)
+        first_rim = len(d["nodes"]) - len(rim)
+        by_k = {n["k"]: first_rim + i for i, n in enumerate(rim)}
+        far8 = next(m for m in d["mails"] if m[4] == "꼬리 8")
+        self.assertEqual(far8[1], by_k[zlib.crc32(tail[8].encode()) % 4])
+        # 한 줄 소식에는 자리 이름('그 밖 N명')이 아니라 그 사람 이름이 뜬다
+        self.assertEqual(far8[5], "먼사람8")
+        # 배치용 이웃 관계에 테두리 자리는 끼지 않는다
+        self.assertFalse([l for l in d["links"] if l[0] >= first_rim or l[1] >= first_rim])
+        self.assertEqual(d["obs"]["stars"], 3)
+        self.assertEqual(d["obs"]["tail_mails"],
+                         sum(1 for m in d["mails"] if m[1] >= first_rim))
+        # 화면 쪽 약속 — 테두리 자리는 배치 계산·나와 잇는 선·이름표에서 빠진다
+        js = self.galaxy.JS
+        self.assertIn("for (i = 1; i < nR; i++) for (j = i + 1; j < nR; j++)", js)
+        self.assertIn("for (i = 1; i < nR; i++) if (vol[i] > 0) addEdge(0, i,", js)
+        self.assertIn("var op = i >= s.nR ? 0 :", js)
+
+    def test_mail_delivered_through_a_list_is_still_mail_to_me(self):
+        """받는 사람·참조 칸에 내 주소가 없어도 받은 메일은 나에게 온 메일이다.
+
+        배포 목록·숨은 참조로 온 메일이 '남들끼리 오간 메일'로 그려졌다. 통계의
+        '받은 메일'은 처음부터 is_sent 로 센다 — 같은 기준으로 맞춘다.
+        """
+        self.store.ingest([MailRecord(
+            message_id="<dl1@t>", subject="팀 전체 공지", sender_name="kim",
+            sender_addr="kim@corp.example", to=["team-all@corp.example"], cc=[],
+            sent_on="2026-07-05T09:00:00", body_text="공지드립니다.")])
+        d = self._build()
+        m = d["mails"][-1]
+        self.assertEqual(m[2], [])                                 # 목록 주소는 사람이 아니다
+        self.assertEqual(m[3], [0])                                # 나는 참조 자리로 받는다
+        self.assertEqual(m[4], "")                                 # 지목받은 메일은 아니다
+        self.assertEqual(d["obs"]["noaddr"], 1)
+        self.assertEqual(d["obs"]["recv"], sum(1 for x in d["mails"] if x[1] != 0))
+
+    def test_my_streak_survives_a_long_cc_line(self):
+        """참조 줄 맨 뒤에 내가 있어도 자료에는 내가 남는다(2026-12-01).
+
+        실제 메일함에서 "참조로 여럿에게 가는 메일이 많으면 내 메일이 안 보인다"는
+        보고의 한 갈래가 이것이었다: 화면이 한 통의 줄기 수를 앞에서부터 잘라, 참조 줄
+        뒤쪽에 있는 나에게 오는 줄기가 아예 안 그려졌다. 서버는 자르지 않고, 화면은
+        나에게 오는 줄기를 상한 밖에서 맨 먼저 넣는다.
+        """
+        many = [f"c{i:02d}@corp.example" for i in range(14)]
+        self.store.ingest([MailRecord(
+            message_id="<g9@t>", subject="전체 공유", sender_name="kim",
+            sender_addr="kim@corp.example", to=["lee@corp.example"], cc=many + [ME],
+            sent_on="2026-07-05T09:00:00", body_text="공유드립니다.")])
+        d = self._build()
+        m = d["mails"][-1]
+        self.assertIn(0, m[3])                                     # 나는 참조 별 목록에 있다
+        self.assertEqual(m[4], "")                                 # 지목받은 메일이 아니다
+        js = self.galaxy.JS
+        # 화면 쪽 약속 — 나에게 오는 줄기는 상한(capOth)을 세기 전에 넣는다
+        me_first = js.index("if (meTo || meCc) put(from, 0,")
+        self.assertLess(me_first, js.index("oth.length < capOth"))
+        # 남의 줄기만 끄는 단추와 그 밝기 자리(내 줄기 gain 과 따로)
+        self.assertIn("'내 메일만'", js)
+        self.assertIn("gl.uniform2f(G.mail.u.u_gain, s.gainMe, mineOnly ? 0 : s.gain)", js)
 
     def test_script_stays_inside_the_house(self):
         js, css = self.galaxy.JS, self.galaxy.CSS
