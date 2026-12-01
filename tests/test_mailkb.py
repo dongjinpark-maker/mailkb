@@ -22713,6 +22713,33 @@ class TestGalaxy(unittest.TestCase):
         self.assertEqual(d["nodes"][w["p"]]["n"], "kim")
         self.assertEqual(d["wait_more"], 0)
 
+    def test_comets_older_than_the_queue_cap_are_left_out_and_counted(self):
+        """너무 오래 묵은 요청은 그리지 않는다 — 주간 보고 '내 차례'와 같은 상한(2026-12-01).
+
+        실제 메일함에서 석 달 전 요청이 계속 내 둘레를 돌았다. 상한은 개입 큐와 같은
+        설정(review.queue_max_days, 기본 21일, 0 = 없음)이고, 판정은 그대로다 — 스레드
+        상세의 칩은 남는다. 뺀 수는 화면에 적는다(조용히 빼지 않는다).
+        """
+        want = {tid for tid, a in actions.classify_threads(self.store, self.cfg).items()
+                if a.level == actions.REQUIRED}
+        d = self._build(today="2026-07-22")                        # 07-01 요청 = 21일째 — 경계 안
+        self.assertEqual({w["tid"] for w in d["wait"]}, want)
+        self.assertEqual((d["wait_old"], d["wait_days"]), (0, 21))
+        d = self._build(today="2026-07-23")                        # 22일째 — 내린다
+        self.assertEqual(d["wait"], [])
+        self.assertEqual((d["wait_old"], d["wait_days"]), (len(want), 21))
+        self.assertEqual(d["wait_more"], 0)
+        self.cfg.raw = {"review": {"queue_max_days": 0}}           # 0 = 상한 없음
+        d = self._build(today="2026-12-01")
+        self.assertEqual({w["tid"] for w in d["wait"]}, want)
+        self.assertEqual(d["wait_old"], 0)
+        # 판정기는 건드리지 않았다 — 칩은 날짜로 사라지지 않는다
+        self.assertEqual({tid for tid, a in actions.classify_threads(self.store, self.cfg).items()
+                          if a.level == actions.REQUIRED}, want)
+        js = self.galaxy.JS                                        # 문자열 고정(동작 확인이 아니다)
+        self.assertIn("'일 넘게 묵은 요청 ' + D.wait_old", js)
+        self.assertIn("'일 넘게 묵은 ' + D.wait_old + '개는 뺌'", js)
+
     def test_window_is_anchored_on_the_last_mail_not_today(self):
         # 통계와 같은 기준 — 며칠 동기화를 쉬었어도 빈 화면이 되지 않는다.
         d = self._build(today="2027-01-01", days=7)
@@ -22994,6 +23021,10 @@ class TestGalaxy(unittest.TestCase):
         # 화면 쪽 약속 — 나에게 오는 줄기는 상한(capOth)을 세기 전에 넣는다
         me_first = js.index("if (meTo || meCc) put(from, 0,")
         self.assertLess(me_first, js.index("oth.length < capOth"))
+        # 받는 사람 줄과 참조 줄은 급이 다르다 — 참조는 작고 흐리게(2026-12-01)
+        self.assertIn("put(from, 0, s.wT[i] + (c++) * .035, 0, meTo ? 1 : CC);", js)
+        self.assertIn("float g = mine>.5 ? (a_tb.w>.99 ? 1. : .4) : 0.;", js)
+        self.assertIn("'참조로 받은 메일 (작고 흐리게)'", js)
         # 남의 줄기만 끄는 단추와 그 밝기 자리(내 줄기 gain 과 따로)
         self.assertIn("'내 메일만'", js)
         self.assertIn("gl.uniform2f(G.mail.u.u_gain, s.gainMe, mineOnly ? 0 : s.gain)", js)

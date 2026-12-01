@@ -99,7 +99,8 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
            없으면(배포 목록·숨은 참조) 나를 참조 칸에 넣는다 — 내 메일함에 들어온
            메일은 나에게 온 메일이다(통계의 '받은 메일'과 같은 기준).
     obs    화면의 ?fps=1 계기에 찍는 관측값(별 수, 꼬리의 몫, 내 주소 없는 수신 등).
-    wait   내 답을 기다리는 스레드 = 공통 판정기의 REQUIRED(최대 MAX_WAIT).
+    wait   내 답을 기다리는 스레드 = 공통 판정기의 REQUIRED 중 review.queue_max_days
+           (기본 21일) 안의 것(최대 MAX_WAIT). 더 묵어 뺀 수는 wait_old.
     links  같은 메일에 함께 나온 사람 쌍(배치용) — 사람마다 가장 가까운 LINKS_PER 명.
 
     기준 시각은 통계와 같이 **마지막 메일**이다(오늘이 아니다) — 며칠 동기화를
@@ -112,6 +113,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
     if not last:
         return {"nodes": [{"n": me}], "mails": [], "wait": [], "links": [],
                 "t0": "", "days": days or 30, "cut": 0, "wait_more": 0,
+                "wait_old": 0, "wait_days": 0,
                 "rim": RIM_SLOTS, "obs": {}}
     end = _dt(last)
     if days not in SPANS:
@@ -232,11 +234,15 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
 
     # 혜성 — 스레드 상세의 요청 칩과 **같은 판정기**를 쓴다(actions.classify_threads 의
     # REQUIRED). 따로 세면 화면마다 숫자가 갈린다. 숨김·수동 해제(✕)는 판정기가 이미
-    # NONE 으로 내린다. 개입 큐의 21일 상한은 두지 않는다 — 오래 묵은 것이 붉게
-    # 가까이 도는 것이 이 그림의 뜻이고, 칩도 날짜로 사라지지 않는다.
+    # NONE 으로 내린다. 그중 **너무 오래 묵은 것은 그리지 않는다** — 주간 보고의 '내 차례'
+    # (개입 큐)와 같은 상한(review.queue_max_days, 기본 21일, 0 = 상한 없음)이다. 석 달 전
+    # 요청이 계속 내 둘레를 돌면 지금 살아 있는 공이 묻힌다(사용자 지적, 2026-12-01).
+    # 스레드 상세의 칩은 그대로 남는다 — 판정을 바꾸는 것이 아니라 이 그림에서만 내린다.
+    # 조용히 빼지 않는다: 뺀 수를 wait_old 로 싣고 화면이 적는다.
     today_d = date.fromisoformat((today or date.today().isoformat())[:10])
     req = [a for a in actions.classify_threads(store, cfg).items()
            if a[1].level == actions.REQUIRED]
+    max_days = int(cfg.opt("review", "queue_max_days", default=21) or 0)
 
     def _age(act) -> int:
         try:
@@ -244,6 +250,9 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         except ValueError:
             return 0
 
+    n_all = len(req)
+    if max_days > 0:
+        req = [kv for kv in req if _age(kv[1]) <= max_days]
     # 나를 지목했거나 내가 끼어 있는 것 먼저, 그다음 최근 것 — 상한에서 잘리는 쪽은 묵은 단체 요청.
     req.sort(key=lambda kv: (not (kv[1].named or kv[1].participated or kv[1].kind == "decide"),
                              _age(kv[1])))
@@ -263,6 +272,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         "links": _links(pair),
         "t0": t_first.isoformat(timespec="minutes"), "days": days,
         "cut": MAX_MAILS if cut else 0, "wait_more": max(0, len(req) - MAX_WAIT),
+        "wait_old": n_all - len(req), "wait_days": max_days,
         "rim": RIM_SLOTS,
         # 관측값 — 남의 메일함에서 "별이 모자란가"를 추측하지 않고 이 숫자로 정한다.
         "obs": {"stars": len(keep), "tail": len(tail), "tail_mails": n_tail, "recv": n_recv,
@@ -337,6 +347,7 @@ CSS = """
 #gx-root .gx-tog[aria-pressed="true"] { border-color: #ffd98a; color: #ffd98a; background: rgba(255,217,138,.12); }
 #gx-root .gx-tog:focus-visible { outline: 2px solid #7fb2ff; outline-offset: 2px; }
 #gx-root .gx-lg.off { opacity: .35; text-decoration: line-through; }
+#gx-root .gx-dot.cc { width: 5px; height: 5px; margin: 0 9px 1px 2px; opacity: .6; box-shadow: 0 0 4px currentColor; }
 #gx-root .gx-tip { position: absolute; left: 0; top: 0; max-width: 360px; padding: 5px 9px;
   background: rgba(14,17,26,.92); border: 1px solid rgba(255,255,255,.16); border-radius: 6px;
   color: #eef2f8; font-size: 12px; pointer-events: none; white-space: nowrap; overflow: hidden;
@@ -415,12 +426,15 @@ var fpsBox = el('div', 'gx-fps'); fpsBox.hidden = QS.get('fps') !== '1';
 var obsBox = el('div', 'gx-fps'); obsBox.hidden = fpsBox.hidden;     // 자료의 관측값 — 한 번 받을 때마다 갱신
 hud.appendChild(fpsBox); hud.appendChild(obsBox);
 var legend = el('div', 'gx-legend');
-[['#ff9e5c', '나에게 온 메일'], ['#61d1ff', '내가 보낸 메일'],
- ['#b8a8ff', '다른 사람끼리 오간 메일'], ['#ff5a4a', '내 답을 기다리는 스레드']].forEach(function (it) {
-  var row = el('div', 'gx-lg'), dot = el('span', 'gx-dot');
+var lgOthers = null;
+[['#ff9e5c', '나를 받는 사람으로 보낸 메일'], ['#ff9e5c', '참조로 받은 메일 (작고 흐리게)', 'cc'],
+ ['#61d1ff', '내가 보낸 메일'], ['#b8a8ff', '다른 사람끼리 오간 메일', 'oth'],
+ ['#ff5a4a', '내 답을 기다리는 스레드']].forEach(function (it) {
+  var row = el('div', 'gx-lg'), dot = el('span', 'gx-dot' + (it[2] === 'cc' ? ' cc' : ''));
   dot.style.color = it[0];
   row.appendChild(dot); row.appendChild(el('span', null, it[1]));
   legend.appendChild(row);
+  if (it[2] === 'oth') lgOthers = row;
 });
 var card = el('div', 'gx-card'); card.hidden = true;
 var tip = el('div', 'gx-tip'); tip.hidden = true;
@@ -446,7 +460,7 @@ var mineBtn = el('button', 'gx-tog', '내 메일만'); mineBtn.type = 'button';
 mineBtn.title = '다른 사람끼리 오간 메일을 끄고 내가 보내고 받은 메일만 봅니다 (M)';
 function updMine() {
   mineBtn.setAttribute('aria-pressed', mineOnly ? 'true' : 'false');
-  legend.childNodes[2].className = 'gx-lg' + (mineOnly ? ' off' : '');
+  lgOthers.className = 'gx-lg' + (mineOnly ? ' off' : '');
 }
 bar.appendChild(btn); bar.appendChild(track); bar.appendChild(mineBtn); bar.appendChild(speed); bar.appendChild(spanSel);
 updMine();
@@ -554,6 +568,9 @@ var MAIL_V = ['#version 300 es',
   'void main(){',
   '  vec3 d = a_to - a_from; float L = length(d);',
   '  float mine = a_tb.z<1.5 ? 1. : 0.;',                                  // 나에게 오거나 내가 보낸 줄기
+  // 급 g — 1: 받는 사람 줄의 내 메일(나를 지목했거나 내가 지목한 것), .4: 참조 줄의 내 메일,
+  // 0: 남들끼리. 머리 크기·흰 심·꼬리 굵기가 급을 따른다(밝기는 a_tb.w 가 따로 낮춘다).
+  '  float g = mine>.5 ? (a_tb.w>.99 ? 1. : .4) : 0.;',
   '  float b = a_tb.w*(mine>.5 ? u_gain.x : u_gain.y);',
   '  float p = (u_time - a_tb.x)/u_dur - a_k*' + TRSP + '*min(1., 4.5/L);',
   '  if(b<=0. || p<=0. || p>=1.){ gl_Position = vec4(2.,2.,2.,1.); gl_PointSize = 0.; v_col = vec4(0.); v_core = 0.; return; }',
@@ -566,10 +583,10 @@ var MAIL_V = ['#version 300 es',
   '  float tail = 1. - a_k/' + TRAIL + '.;',
   '  float fade = smoothstep(0.,.08,p)*smoothstep(1.,.92,p);',
   '  vec3 col = a_tb.z<.5 ? vec3(1.,.62,.36) : (a_tb.z<1.5 ? vec3(.38,.82,1.) : vec3(.72,.66,1.));',
-  // 남의 줄기는 머리가 작고 흰 심이 옅고 꼬리가 가늘다 — 겹쳐도 내 줄기를 덮지 못한다.
-  '  v_col = vec4(col, (a_k<.5 ? 1. : mix(.45,.72,mine)*tail*tail)*fade*b);',
-  '  v_core = a_k<.5 ? mix(.3,1.,mine) : 0.;',
-  '  gl_PointSize = max(1.5*u_dpr, u_px*(a_k<.5 ? mix(.3,.5,mine) : mix(.15,.25,mine)*tail+.05)*mix(.8,1.,min(1.,a_tb.w))/cp.w);',
+  // 급이 낮을수록 머리가 작고 흰 심이 옅고 꼬리가 가늘다 — 겹쳐도 윗급을 덮지 못한다.
+  '  v_col = vec4(col, (a_k<.5 ? 1. : mix(.45,.72,g)*tail*tail)*fade*b);',
+  '  v_core = a_k<.5 ? mix(.3,1.,g) : 0.;',
+  '  gl_PointSize = max(1.5*u_dpr, u_px*(a_k<.5 ? mix(.3,.5,g) : mix(.15,.25,g)*tail+.05)*mix(.8,1.,min(1.,a_tb.w))/cp.w);',
   '}'].join('\n');
 
 var COMET_V = ['#version 300 es',
@@ -850,7 +867,9 @@ function build(data) {
   // 떠나고 상한에 잘리지 않는다(예전에는 참조 줄 뒤쪽에 있으면 잘려서 안 그려졌다).
   // 남들끼리의 줄기는 한 통에 capOth 개까지이고, 줄기가 많은 통일수록 하나하나를
   // 어둡게 한다 — 참조 12명짜리 한 통이 내 줄기 하나를 12배로 덮지 않게.
-  var rowsI = [], nDirect = 0;
+  // 받는 사람 줄과 참조 줄은 급이 다르다 — 나를 지목한 메일(내가 처리할 것)과 참조로 흘러온
+  // 메일이 같은 세기로 날면 참조가 많은 메일함에서 지목한 메일이 묻힌다. CC = 참조의 밝기.
+  var rowsI = [], nDirect = 0, CC = .45;
   s.nMine = 0; s.nOth = 0;
   function put(from, to, tt, kind, b) {
     rowsI.push([pos[from * 3], pos[from * 3 + 1], pos[from * 3 + 2], pos[to * 3], pos[to * 3 + 1], pos[to * 3 + 2],
@@ -865,14 +884,14 @@ function build(data) {
       for (pass = 0; pass < 2; pass++) {
         list = m[2 + pass];
         for (j = 0; j < list.length && j < (pass ? capCc : capTo); j++) {
-          if (list[j] !== 0) put(0, list[j], s.wT[i] + (c++) * .035, 1, pass ? .5 : 1);
+          if (list[j] !== 0) put(0, list[j], s.wT[i] + (c++) * .035, 1, pass ? CC : 1);
         }
       }
       continue;
     }
     var meTo = m[2].indexOf(0) >= 0, meCc = !meTo && m[3].indexOf(0) >= 0;
     if (meTo) nDirect++;
-    if (meTo || meCc) put(from, 0, s.wT[i] + (c++) * .035, 0, meTo ? 1 : .6);
+    if (meTo || meCc) put(from, 0, s.wT[i] + (c++) * .035, 0, meTo ? 1 : CC);
     var oth = [];
     for (pass = 0; pass < 2; pass++) {
       list = m[2 + pass];
@@ -1112,6 +1131,8 @@ function select(h) {
     if (h.i === 0) {
       card.appendChild(el('div', 'gx-cl', '이 기간에 받은 메일 ' + S.recvAt[S.M] + '통 · 보낸 메일 ' + S.sentAt[S.M] + '통'));
       card.appendChild(el('div', 'gx-cl', '내 답을 기다리는 스레드 ' + (S.comets.length + (D.wait_more || 0)) + '개'));
+      if (D.wait_old) card.appendChild(el('div', 'gx-cl', D.wait_days + '일 넘게 묵은 요청 ' + D.wait_old +
+        '개는 그리지 않았습니다. 스레드 화면의 요청 표시는 그대로입니다.'));
     } else if (nd.oth) {
       card.appendChild(el('div', 'gx-cl', '메일이 적어 이 자리에 묶은 ' + nd.c + '명입니다.'));
       card.appendChild(el('div', 'gx-cl', '이 기간에 받은 메일 ' + S.fromThem[h.i] + '통 · 내가 보낸 메일 ' + S.toThem[h.i] + '통'));
@@ -1251,7 +1272,8 @@ function draw(now) {
   if (ds !== lastDate) { hDate.textContent = ds; lastDate = ds; }
   var sub = '받은 메일 ' + s.recvAt[pSend] + ' · 보낸 메일 ' + s.sentAt[pSend] +
             ' · 내 답을 기다리는 스레드 ' + lower(s.bornSorted, s.bornSorted.length, T) +
-            (ended && D.wait_more ? ' (그 밖 ' + D.wait_more + '개)' : '') + s.tail;
+            (ended && D.wait_more ? ' (그 밖 ' + D.wait_more + '개)' : '') +
+            (ended && D.wait_old ? ' · ' + D.wait_days + '일 넘게 묵은 ' + D.wait_old + '개는 뺌' : '') + s.tail;
   if (sub !== lastHud) { hSub.textContent = sub; lastHud = sub; }
   if (document.activeElement !== rng) rng.value = String(Math.round(T / s.DUR * 1000));
 
