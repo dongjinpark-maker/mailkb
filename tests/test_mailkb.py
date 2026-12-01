@@ -22659,6 +22659,13 @@ class TestGalaxy(unittest.TestCase):
         kw.setdefault("today", "2026-07-06")
         return self.galaxy.build(self.store, self.cfg, **kw)
 
+    def _wide_links(self):
+        """문턱·꼽는 수를 풀어, 한 번이라도 함께 세어진 쌍이 전부 드러나게 만든 자료."""
+        with mock.patch.object(self.galaxy, "LINK_FLOOR", 0.01), \
+                mock.patch.object(self.galaxy, "LINKS_PER", 99), \
+                mock.patch.object(self.galaxy, "TOP_PEOPLE", 60):
+            return self._build(today="2026-07-07")
+
     def test_nodes_are_people_i_actually_exchanged_with(self):
         d = self._build()
         names = [n["n"] for n in d["nodes"]]
@@ -22758,6 +22765,148 @@ class TestGalaxy(unittest.TestCase):
         self.assertIn('path == "/stats/galaxy"', src)
         self.assertIn('path == "/stats/galaxy/data"', src)
         self.assertIn("galaxy.build(store, self.cfg", src)
+
+    def test_rank_and_distance_use_the_people_screen_intensity(self):
+        """별의 순위·거리는 인물 화면의 교류 강도와 같은 공식이다(사용자 지정, 2026-12-01).
+
+        머리글에 나온 횟수로 재면 남들끼리 주고받은 메일의 참조 줄 단골이 나와 가깝게
+        놓인다 — 화면 설명('나와 많이 오갈수록 가까이')과 어긋났다. 공식은
+        report.intensity 한 곳이고, 창만 다르다(인물 화면 26주, 여기는 재생 기간).
+        """
+        from mailkb import report
+        self.assertIs(report.intensity, report._intensity)                # 인물 화면이 쓰는 바로 그 함수
+        d = self._build()
+        by = {n["n"]: n for n in d["nodes"][1:]}
+        self.assertEqual(by["kim"]["w"], report.intensity(2, 0, "", ""))   # g1·g3 을 받았다
+        self.assertEqual(by["lee"]["w"], report.intensity(0, 1, "", ""))   # g2 를 보냈다
+        names = [n["n"] for n in d["nodes"][1:]]
+        self.assertLess(names.index("kim"), names.index("lee"))            # 강도순
+        with mock.patch.object(report, "_intensity", lambda r, s, a, b: s * 10.0), \
+                mock.patch.object(report, "intensity", lambda r, s, a, b: s * 10.0):
+            d2 = self._build()                                             # 공식을 바꾸면 따라 바뀐다
+        names2 = [n["n"] for n in d2["nodes"][1:]]
+        self.assertLess(names2.index("lee"), names2.index("kim"))
+        # 내 주소인데 is_sent 가 0 으로 들어온 메일(수집 뒤에 주소를 추가한 경우)도 내가 보낸
+        # 것으로 센다 — 그림은 '나 → lee' 로 그리면서 강도에서는 빠지던 어긋남
+        self.store.ingest([MailRecord(
+            message_id="<alias@t>", subject="다른 주소로", sender_name="김도현",
+            sender_addr="dh.alias@corp.example", to=["lee@corp.example"], cc=[],
+            sent_on="2026-07-05T09:00:00", body_text="보냅니다.")])
+        self.cfg.my_addresses.append("dh.alias@corp.example")
+        d3 = self._build()
+        self.assertEqual(d3["mails"][-1][1], 0)
+        self.assertEqual({n["n"]: n for n in d3["nodes"][1:]}["lee"]["w"],
+                         report.intensity(0, 2, "", ""))
+        # 아래는 화면 스크립트의 문자열 고정이다 — 동작 확인이 아니다(스크립트는 이 테스트에서
+        # 돌릴 수 없다). 동작은 헤드리스 화면과 ?fps=1 계기로 본다.
+        js = self.galaxy.JS
+        self.assertIn("sc[i] = nodes[i].w || 0", js)                       # 화면은 서버가 준 값으로 놓는다
+        self.assertIn("Math.sqrt(Math.min(1, sc[i] / wmax))", js)
+
+    def test_neighbours_are_picked_per_person_and_big_cc_lines_count_little(self):
+        """이웃 선 — 함께 나온 사람 수로 나눠 세고, 사람마다 가까운 몇 명만 잇는다.
+
+        그냥 세어 전체 상위 쌍을 쓰면 참조가 많은 메일함에서 상위 사람들이 전부 서로
+        이웃이 되어 한쪽에 뭉친다(가상 메일함에서 가까운 9명의 쏠림 0.98 → 고친 뒤 0.15).
+        """
+        d = self._build()
+        idx = {n["n"]: i for i, n in enumerate(d["nodes"])}
+        self.assertEqual(d["links"], [[idx["kim"], idx["lee"], 8.0]])      # g3: 둘이 함께 = 몫 1
+        # 여섯이 함께 나온 메일 한 통은 쌍마다 1/5 — 이웃으로 치지 않는다
+        crowd = [f"g{i}@corp.example" for i in range(5)]
+        self.store.ingest([MailRecord(
+            message_id=f"<w{i}@t>", subject="안부", sender_name=a.split("@")[0],
+            sender_addr=a, to=[ME], cc=[], sent_on=f"2026-07-05T08:0{i}:00",
+            body_text="안녕하세요.") for i, a in enumerate(crowd)] + [MailRecord(
+            message_id="<big@t>", subject="전체 회람", sender_name="kim",
+            sender_addr="kim@corp.example", to=crowd, cc=[ME],
+            sent_on="2026-07-05T09:00:00", body_text="회람합니다.")])
+        d = self._build()
+        self.assertEqual(len(d["links"]), 1)
+        with mock.patch.object(self.galaxy, "LINK_FLOOR", 0.1), \
+                mock.patch.object(self.galaxy, "LINKS_PER", 2):
+            d = self._build()
+        ends = {x for l in d["links"] for x in l[:2]}
+        self.assertTrue(d["links"])
+        # 사람마다 2명까지 꼽는다 — 남이 나를 꼽아 늘 수는 있어도, 전원이 전원과 이어지지는 않는다
+        self.assertLess(len(d["links"]), 15)                               # 6명 전부 이으면 15쌍
+        self.assertTrue(all(1 <= l[2] <= 8 for l in d["links"]))
+        self.assertGreaterEqual(len(ends), 6)                              # 여섯 모두 누군가와 이어진다
+        # 아래는 화면 스크립트의 문자열 고정이다(동작 확인이 아니다)
+        js = self.galaxy.JS
+        self.assertIn("for (var it = 0; it < 380; it++)", js)              # 360 + 마무리 20회
+        self.assertIn("f = (cx * pos[i * 3] + cz * pos[i * 3 + 2]) / d;", js)   # 가운데 맞춤은 방향으로만
+        self.assertIn("'개 · 쏠림 전체 ' + s.lean.toFixed(2) + ' / 가까운 '", js)  # 추측 말고 숫자로
+
+    def test_each_person_keeps_their_strongest_neighbours(self):
+        """사람마다 **가장 가까운** 사람을 꼽는다 — 약한 쪽을 꼽아도 통과하던 빈틈을 막는다."""
+        A, B, C, D = (f"n{x}@corp.example" for x in "abcd")
+        recs, t = [], 0
+
+        def mail(sender, to):
+            nonlocal t
+            t += 1
+            recs.append(MailRecord(
+                message_id=f"<n{t}@t>", subject="논의", sender_name=sender.split("@")[0],
+                sender_addr=sender, to=to, cc=[ME], sent_on=f"2026-07-05T09:{t:02d}:00",
+                body_text="의견입니다."))
+        for x in (B, D):
+            mail(x, [ME])                                          # B·D 도 나와 오간 사람(별)이다
+        for _ in range(3):
+            mail(A, [B])                                           # A–B 3
+            mail(C, [D])                                           # C–D 3
+        mail(A, [C])                                               # A–C 1 — 둘 다 더 가까운 사람이 있다
+        self.store.ingest(recs)
+        with mock.patch.object(self.galaxy, "LINKS_PER", 1):
+            d = self._build()
+        idx = {n["n"]: i for i, n in enumerate(d["nodes"])}
+        got = {(l[0], l[1]): l[2] for l in d["links"]}
+        pair = lambda x, y: (min(idx[x], idx[y]), max(idx[x], idx[y]))
+        self.assertEqual(set(got), {pair("na", "nb"), pair("nc", "nd"), pair("kim", "lee")})
+        self.assertEqual(got[pair("na", "nb")], 8.0)               # 가장 센 쌍이 8
+        self.assertLess(got[pair("kim", "lee")], 8.0)              # 몫 1 은 그보다 약하다
+
+    def test_link_floor_survives_float_sums_and_long_cc_lines_are_sampled_fairly(self):
+        """독립 검토(2026-12-01)에서 나온 두 가지.
+
+        ① 1/6 을 여섯 번 더하면 0.9999999999999999 — 몫이 정확히 1 인 쌍이 문턱에서
+          떨어졌다(함께 나온 사람 수에 따라 붙었다 떨어졌다 했다).
+        ② 쌍을 세는 사람 수 상한을 앞에서부터 잘라, 순위 낮은 사람은 긴 참조 줄에서
+          한 번도 이웃을 얻지 못했다. 이어진 구간을 돌려 뽑는 것도 틀렸다 — 순위가
+          먼 쌍이 한 번도 세어지지 않아 '순위가 가까운 사람'끼리만 이웃이 됐다.
+          고르게 뽑는다: 늘 함께 나온 30명은 435쌍 전부가 한 번은 세어진다.
+        """
+        seven = [f"s{i}@corp.example" for i in range(7)]
+        recs = [MailRecord(message_id=f"<s{i}@t>", subject="안부", sender_name=f"s{i}",
+                           sender_addr=a, to=[ME], cc=[], sent_on=f"2026-07-05T08:{i:02d}:00",
+                           body_text="안녕하세요.") for i, a in enumerate(seven)]
+        recs += [MailRecord(message_id=f"<c{i}@t>", subject="회람", sender_name="s0",
+                            sender_addr=seven[0], to=seven[1:], cc=[ME],
+                            sent_on=f"2026-07-05T09:{i:02d}:00", body_text="회람합니다.")
+                 for i in range(6)]                                # 7명이 6번 = 쌍마다 6 × 1/6
+        self.store.ingest(recs)
+        with mock.patch.object(self.galaxy, "LINKS_PER", 6):
+            d = self._build()
+        idx = {n["n"]: i for i, n in enumerate(d["nodes"])}
+        ids = {idx[f"s{i}"] for i in range(7)}
+        self.assertEqual(sum(1 for l in d["links"] if l[0] in ids and l[1] in ids), 21)
+
+        # 30명이 회람 100통에 늘 함께 — 어느 쌍이든 똑같이 가깝다. 이어진 구간으로 뽑으면
+        # 순위가 12 이상 떨어진 쌍은 한 번도 세어지지 않는다(435쌍 중 330쌍만).
+        many = [f"m{i:02d}@corp.example" for i in range(30)]
+        recs = [MailRecord(message_id=f"<m{i}-{j}@t>", subject="안부", sender_name=f"m{i:02d}",
+                           sender_addr=a, to=[ME], cc=[], sent_on=f"2026-07-06T08:{i:02d}:{j:02d}",
+                           body_text="안녕하세요.") for i, a in enumerate(many) for j in range(30 - i)]
+        recs += [MailRecord(message_id=f"<mc{i}@t>", subject="전체 회람", sender_name="m00",
+                            sender_addr=many[0], to=many[1:], cc=[ME],
+                            sent_on=f"2026-07-06T{9 + i // 60:02d}:{i % 60:02d}:00",
+                            body_text="회람합니다.") for i in range(100)]
+        self.store.ingest(recs)
+        d = self._wide_links()
+        idx = {n["n"]: i for i, n in enumerate(d["nodes"])}
+        ids = {idx[f"m{i:02d}"] for i in range(30)}
+        self.assertEqual(sum(1 for l in d["links"] if l[0] in ids and l[1] in ids), 435)
+        self.assertEqual(d["links"], self._wide_links()["links"])  # 씨앗 고정 — 다시 만들어도 같다
 
     def test_the_tail_is_scattered_over_the_rim_not_piled_on_one_star(self):
         """별이 못 된 사람(꼬리)은 한 별이 아니라 테두리 자리에 흩는다(2026-12-01).

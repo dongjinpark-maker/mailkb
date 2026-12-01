@@ -17,10 +17,12 @@ MAX_MAILS 통까지이고 넘으면 최근 것만 싣되 그 사실을 화면에
 from __future__ import annotations
 
 import collections
+import math
+import random
 import zlib
 from datetime import date, datetime, timedelta
 
-from . import actions
+from . import actions, report
 
 SPANS = (7, 14, 30, 90)     # 고를 수 있는 기간(일)
 AUTO_MAX = 3000             # 기간 자동 선택의 상한(통)
@@ -28,6 +30,9 @@ MAX_MAILS = 20000           # 한 응답에 싣는 메일 상한
 TOP_PEOPLE = 48             # 이름을 달고 별로 서는 사람 수
 RIM_SLOTS = 64              # 테두리 자리 수 — 별이 못 된 사람은 주소로 정해지는 자리에 묶인다
 MAX_WAIT = 60               # 혜성 상한
+LINKS_PER = 3               # 배치용 이웃 선 — 사람마다 가장 가까운 몇 명까지
+LINK_FLOOR = 1.0            # 이웃으로 치는 최소 몫(둘이 주고받은 메일 한 통 = 1)
+PAIR_CAP = 12               # 한 메일에서 쌍을 세는 사람 수 상한(쌍은 제곱으로 는다) — 넘으면 고르게 뽑는다
 
 def _split(s: str) -> list[str]:
     return [a.strip().lower() for a in (s or "").split(";") if a.strip()]
@@ -35,6 +40,26 @@ def _split(s: str) -> list[str]:
 
 def _dt(iso: str) -> datetime:
     return datetime.fromisoformat((iso or "")[:19])
+
+
+def _links(pair: dict) -> list[list]:
+    """배치용 이웃 선 — 사람마다 가장 가까운 LINKS_PER 명을 꼽는다. 한쪽만 꼽아도 선이라
+    여럿에게 꼽힌 사람의 선은 LINKS_PER 보다 많다.
+
+    전체에서 센 쌍 상위 N개를 쓰면 상위 사람들끼리만 전부 이어져 한 덩어리가 된다.
+    사람마다 꼽으면 덩어리가 여럿으로 갈린다. 세기는 1~8(화면의 용수철 세기).
+    """
+    best: dict = collections.defaultdict(list)
+    for (a, b), w in pair.items():
+        if w >= LINK_FLOOR - 1e-9:                # 1/6 을 여섯 번 더하면 0.9999999999999999 다
+            best[a].append((w, b))
+            best[b].append((w, a))
+    keep = set()
+    for a, lst in best.items():
+        for _, b in sorted(lst, reverse=True)[:LINKS_PER]:
+            keep.add((min(a, b), max(a, b)))
+    top = max((pair[k] for k in keep), default=1.0)
+    return [[a, b, round(1 + 7 * math.sqrt(pair[(a, b)] / top), 2)] for a, b in sorted(keep)]
 
 
 def _named(i, first_rim: int) -> int:
@@ -75,7 +100,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
            메일은 나에게 온 메일이다(통계의 '받은 메일'과 같은 기준).
     obs    화면의 ?fps=1 계기에 찍는 관측값(별 수, 꼬리의 몫, 내 주소 없는 수신 등).
     wait   내 답을 기다리는 스레드 = 공통 판정기의 REQUIRED(최대 MAX_WAIT).
-    links  같은 메일에 함께 나온 사람 쌍(배치용).
+    links  같은 메일에 함께 나온 사람 쌍(배치용) — 사람마다 가장 가까운 LINKS_PER 명.
 
     기준 시각은 통계와 같이 **마지막 메일**이다(오늘이 아니다) — 며칠 동기화를
     쉬었어도 빈 화면이 되지 않는다. 숨긴 스레드와 Outlook 에서 사라진 메일은 뺀다.
@@ -103,29 +128,33 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
     mine = {a.lower() for a in cfg.my_addresses}
 
     vol: collections.Counter = collections.Counter()   # 머리글에 나온 횟수(받는 사람 칸 포함)
-    ex: collections.Counter = collections.Counter()    # 나와 오간 통수 — 별을 뽑는 순위
+    got: collections.Counter = collections.Counter()   # 이 사람에게서 받은 통수
+    gave: collections.Counter = collections.Counter()  # 내가 이 사람을 받는 사람으로 보낸 통수
     talked: set[str] = set()
     parsed = []
     for r in rows:
         s = (r["sender_addr"] or "").lower()
         to, cc = _split(r["to_addrs"]), _split(r["cc_addrs"])
         parsed.append((r, s, to, cc))
-        if r["is_sent"]:
+        if r["is_sent"] or s in mine:             # 아래 node() 와 같은 기준 — 내 주소면 내가 보낸 것
             for a in to:
                 if a not in mine:
                     talked.add(a)
-                    ex[a] += 1
+                    gave[a] += 1
         elif s and s not in mine:
             vol[s] += 1
-            ex[s] += 1
+            got[s] += 1
             talked.add(s)
         for a in to + cc:
             if a not in mine:
                 vol[a] += 1
-    # 별은 **나와 오간 통수** 순으로 뽑는다. 머리글에 나온 횟수로 뽑으면, 참조가 많은
-    # 메일함에서는 참조 줄 단골이 자리를 차지하고 정작 많이 보내는 사람(받는 사람 칸에는
-    # 안 나오는 자동 발송 등)이 꼬리로 밀린다 — 가상 메일함에서 152통 보낸 주소가 꼬리,
-    # 12통 오간 사람이 별이었다(2026-12-01).
+    # 별의 순위와 거리는 **인물 화면의 교류 강도**와 같은 공식이다(report.intensity —
+    # 받은 통수 × 1 + 내가 보낸 통수 × 0.5). 창만 다르다: 인물 화면은 최근 26주, 여기는
+    # 재생하는 기간. 공식을 고치면 두 화면이 함께 바뀐다(사용자 지정, 2026-12-01).
+    # 머리글에 나온 횟수로 뽑으면, 참조가 많은 메일함에서는 참조 줄 단골이 자리를 차지하고
+    # 정작 많이 보내는 주소가 꼬리로 밀린다 — 가상 메일함에서 152통 보낸 주소가 꼬리,
+    # 12통 오간 사람이 별이었다.
+    ex = {a: report.intensity(got[a], gave[a], "", "") for a in talked}
     people = sorted(talked, key=lambda a: (-ex[a], -vol[a], a))
     keep, tail = people[:TOP_PEOPLE], people[TOP_PEOPLE:]
     idx = {a: i + 1 for i, a in enumerate(keep)}
@@ -138,7 +167,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
 
     nodes: list[dict] = [{"n": me}]
     for a in keep:
-        nodes.append({"n": name_of(a), "a": a,
+        nodes.append({"n": name_of(a), "a": a, "w": ex[a],
                       "bot": 1 if cfg.is_noise_sender_hard(a) else 0})
     # 꼬리 — 테두리 자리. crc32 는 실행마다 같다(hash() 는 프로세스마다 달라 자리가 튄다).
     first_rim = len(nodes)
@@ -157,7 +186,8 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
 
     t_first = _dt(rows[0]["sent_on"]) if rows else end
     mails: list[list] = []
-    pair: collections.Counter = collections.Counter()
+    pair: dict = collections.defaultdict(float)
+    pick = random.Random(0)                       # 씨앗 고정 — 같은 메일함이면 같은 이웃
     n_recv = n_tail = n_noaddr = 0
     for r, s_addr, to_a, cc_a in parsed:
         s = node(s_addr, bool(r["is_sent"]))
@@ -183,10 +213,22 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
         elif s == 0 and to and to[0] >= first_rim:
             row.append(name_of(next(a for a in to_a if node(a) == to[0])))
         mails.append(row)
-        ppl = sorted({x for x in [s] + to + cc if x and x < first_rim})[:8]
-        for i, a in enumerate(ppl):
-            for b in ppl[i + 1:]:
-                pair[(a, b)] += 1
+        # 이웃 관계 — 한 메일에 함께 나온 사람끼리. k 명이 함께면 한 쌍의 몫은 1/(k-1):
+        # 둘이 주고받은 메일은 강한 증거, 15명 참조 메일은 약한 증거다. 그냥 세면 참조가
+        # 많은 메일함에서 상위 사람들이 전부 서로 이웃이 되어 한쪽에 뭉친다.
+        ppl = sorted({x for x in [s] + to + cc if x and x < first_rim})
+        k = len(ppl)
+        if k > 1:
+            share = 1.0 / (k - 1)
+            if k > PAIR_CAP:
+                # 앞에서부터 자르면 순위 낮은 사람이 긴 참조 줄에서 늘 빠지고, 이어진
+                # 구간을 돌려 뽑으면 '순위가 가까운 사람'끼리만 이웃이 된다(독립 검토에서
+                # 나옴). 고르게 뽑고, 뽑힐 확률만큼 몫을 키워 기대값을 그대로 둔다.
+                ppl = sorted(pick.sample(ppl, PAIR_CAP))
+                share *= k * (k - 1) / (PAIR_CAP * (PAIR_CAP - 1))
+            for i, a in enumerate(ppl):
+                for b in ppl[i + 1:]:
+                    pair[(a, b)] += share
 
     # 혜성 — 스레드 상세의 요청 칩과 **같은 판정기**를 쓴다(actions.classify_threads 의
     # REQUIRED). 따로 세면 화면마다 숫자가 갈린다. 숨김·수동 해제(✕)는 판정기가 이미
@@ -218,7 +260,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
 
     return {
         "nodes": nodes, "mails": mails, "wait": wait,
-        "links": [[a, b, w] for (a, b), w in pair.most_common(160) if w >= 2],
+        "links": _links(pair),
         "t0": t_first.isoformat(timespec="minutes"), "days": days,
         "cut": MAX_MAILS if cut else 0, "wait_more": max(0, len(req) - MAX_WAIT),
         "rim": RIM_SLOTS,
@@ -666,47 +708,85 @@ function build(data) {
   var nR = n;                                      // 이름 있는 별의 끝 — 테두리 자리(oth)는 그 뒤에 모여 있다
   for (i = 1; i < n; i++) if (nodes[i].oth) { nR = i; break; }
   s.nR = nR;
-  var wmax = 1;
-  for (i = 1; i < nR; i++) if (vol[i] > wmax) wmax = vol[i];
+  // 거리·크기는 서버가 준 교류 강도(w — 인물 화면과 같은 공식). 자동 발송은 양과 무관하게
+  // 바깥에 두므로 기준(1위)에서도 뺀다 — 안 빼면 알림 주소 하나가 사람 전부를 바깥으로 민다.
+  var sc = new Float32Array(n), wmax = 1e-6;
+  for (i = 1; i < nR; i++) { sc[i] = nodes[i].w || 0; if (!nodes[i].bot && sc[i] > wmax) wmax = sc[i]; }
 
   // 배치 — 나와 많이 오간 사람일수록 가까이, 같은 메일에 자주 함께 나온 사람끼리 이웃
   var pos = new Float32Array(n * 3), R = new Float32Array(n), cs = new Float32Array(n * 4);
   var TINT = [[.76, .86, 1], [1, .94, .84], [1, .84, .72], [.84, .92, 1]];
   for (i = 1; i < n; i++) {
-    var nd = nodes[i], w = Math.sqrt(Math.min(1, vol[i] / wmax));
-    // 테두리 자리는 서버가 준 번호(k)대로 바깥 고리에 고정 — 흐리고 작은 별, 배치 계산에서 뺀다.
-    R[i] = nd.oth ? 10.3 + (nd.k % 2) * .55 : nd.bot ? 8.3 + rnd() * 1.1 : 2.8 + 4.6 * (1 - w);
-    var a0 = nd.oth ? (nd.k + .5) / (data.rim || 64) * 6.2832 : rnd() * 6.2832;
-    pos[i * 3] = Math.cos(a0) * R[i]; pos[i * 3 + 2] = Math.sin(a0) * R[i];
+    var nd = nodes[i], w = Math.sqrt(Math.min(1, sc[i] / wmax));
+    // R 은 **목표** 거리다 — 별이 많으면 서로 밀려 실제 자리는 이보다 바깥이 된다(순서는 남는다).
+    // 테두리 자리(oth)는 배치 계산에서 빼고, 계산이 끝난 뒤 가장 먼 별 바깥에 놓는다.
+    if (nd.oth) R[i] = 0;
+    else {
+      R[i] = nd.bot ? 8.3 + rnd() * 1.1 : 2.8 + 4.6 * (1 - w);
+      var a0 = rnd() * 6.2832;
+      pos[i * 3] = Math.cos(a0) * R[i]; pos[i * 3 + 2] = Math.sin(a0) * R[i];
+    }
     var t = nd.oth ? [.4, .42, .56] : nd.bot ? [.5, .56, .7] : TINT[i % 4];
     cs.set([t[0], t[1], t[2], nd.oth ? .36 : nd.bot ? .5 : .62 + .8 * w], i * 4);
   }
   cs.set([1, .8, .42, 3.0], 0);
   var links = data.links || [], fx = new Float32Array(n), fz = new Float32Array(n);
-  for (var it = 0; it < 360; it++) {
-    var alpha = 1 - it / 360, dx, dz, d2, d, f;
+  // 360회는 세 힘(서로 밀기·이웃끼리 당기기·제 거리로 끌기) + 가운데 맞춤, 마지막 20회는
+  // 이웃 선과 가운데 맞춤 없이 밀기와 제 거리로 끌기만 한다(뭉친 곳 풀기).
+  // 가운데 맞춤 = 별들의 무게중심을 나에게. 방향 자체에는 뜻이 없으므로(뜻은 '누구와
+  // 이웃인가'뿐) 잃는 것이 없다 — 안 맞추면 이웃끼리 당기는 힘 때문에 한쪽으로 쏠린다.
+  // 거리에는 뜻이 있으므로(교류 강도) **방향으로만** 민다: 나를 향한 성분은 뺀다. 안 빼면
+  // 별이 하나뿐일 때 제 자리가 곧 무게중심이라 안쪽으로 끌려 들어온다.
+  for (var it = 0; it < 380; it++) {
+    var fin = it >= 360, alpha = fin ? .5 * (1 - (it - 360) / 20) : 1 - it / 360, dx, dz, d2, d, f;
     fx.fill(0); fz.fill(0);
     for (i = 1; i < nR; i++) for (j = i + 1; j < nR; j++) {
       dx = pos[i * 3] - pos[j * 3]; dz = pos[i * 3 + 2] - pos[j * 3 + 2];
       d2 = Math.max(.05, dx * dx + dz * dz); f = 1.3 / d2; d = Math.sqrt(d2);
       fx[i] += dx / d * f; fz[i] += dz / d * f; fx[j] -= dx / d * f; fz[j] -= dz / d * f;
     }
-    for (var li = 0; li < links.length; li++) {
+    for (var li = 0; li < links.length && !fin; li++) {
       i = links[li][0]; j = links[li][1];
       dx = pos[j * 3] - pos[i * 3]; dz = pos[j * 3 + 2] - pos[i * 3 + 2];
       d = Math.sqrt(dx * dx + dz * dz) || 1e-3; f = .018 * Math.min(8, links[li][2]) * (d - 1.3);
       fx[i] += dx / d * f; fz[i] += dz / d * f; fx[j] -= dx / d * f; fz[j] -= dz / d * f;
     }
+    var cx = 0, cz = 0;
+    for (i = 1; i < nR && !fin; i++) { cx += pos[i * 3]; cz += pos[i * 3 + 2]; }
+    // 별이 몇 개뿐이면 맞추지 않는다 — 둘셋을 사방으로 벌리면 이웃이라는 뜻이 사라진다(6개까지 0, 16개부터 온전히).
+    var ck = .5 * Math.min(1, Math.max(0, (nR - 7) / 10)) / Math.max(1, nR - 1);
+    cx *= ck; cz *= ck;
     for (i = 1; i < nR; i++) {
       d = Math.sqrt(pos[i * 3] * pos[i * 3] + pos[i * 3 + 2] * pos[i * 3 + 2]) || 1e-3;
+      f = (cx * pos[i * 3] + cz * pos[i * 3 + 2]) / d;               // 무게중심 힘 중 나를 향한 성분
+      fx[i] -= cx - f * pos[i * 3] / d; fz[i] -= cz - f * pos[i * 3 + 2] / d;
       f = (R[i] - d) * .3;
       fx[i] += pos[i * 3] / d * f; fz[i] += pos[i * 3 + 2] / d * f;
       var st = Math.sqrt(fx[i] * fx[i] + fz[i] * fz[i]), cap = Math.min(1, .45 / (st || 1));
       pos[i * 3] += fx[i] * cap * alpha; pos[i * 3 + 2] += fz[i] * cap * alpha;
     }
   }
+  var far = 0;
+  for (i = 1; i < nR; i++) far = Math.max(far, Math.hypot(pos[i * 3], pos[i * 3 + 2]));
+  for (i = nR; i < n; i++) {                       // 테두리 — 서버가 준 번호(k)대로, 모든 별의 바깥 고리에
+    R[i] = Math.max(10.3, far + .8) + (nodes[i].k % 2) * .55;
+    var ar = (nodes[i].k + .5) / (data.rim || 64) * 6.2832;
+    pos[i * 3] = Math.cos(ar) * R[i]; pos[i * 3 + 2] = Math.sin(ar) * R[i];
+  }
   for (i = 1; i < n; i++) pos[i * 3 + 1] = (rnd() - .5) * 1.5 * (R[i] / 9);
   s.pos = pos; s.cs = cs; s.vol = vol;
+  // 쏠림 — 방향 단위벡터 평균의 길이(0 = 사방 고름, 1 = 전부 한쪽). ?fps=1 에 찍는다.
+  // 전체만 보면 이름표가 붙는 가까운 몇 명이 한쪽에 뭉친 것을 못 잡는다 — 둘 다 잰다.
+  function lean(pick) {
+    var lx = 0, lz = 0, ln = 0, q, dd;
+    for (q = 1; q < nR; q++) {
+      if (!pick(q)) continue;
+      dd = Math.hypot(pos[q * 3], pos[q * 3 + 2]) || 1;
+      lx += pos[q * 3] / dd; lz += pos[q * 3 + 2] / dd; ln++;
+    }
+    return ln ? Math.hypot(lx, lz) / ln : 0;
+  }
+  s.lean = lean(function (q) { return !nodes[q].bot; });
   var maxR = 6;
   for (i = 1; i < n; i++) maxR = Math.max(maxR, Math.hypot(pos[i * 3], pos[i * 3 + 2]));
   dist = Math.max(9, Math.min(20, maxR * 1.4));
@@ -755,7 +835,7 @@ function build(data) {
     if (emap[key] != null) return;
     emap[key] = edges.length; edges.push([a, b, wt]);
   }
-  for (i = 1; i < nR; i++) if (vol[i] > 0) addEdge(0, i, .012 + .04 * Math.sqrt(Math.min(1, vol[i] / wmax)));
+  for (i = 1; i < nR; i++) if (vol[i] > 0) addEdge(0, i, .012 + .04 * Math.sqrt(Math.min(1, sc[i] / wmax)));
   for (i = 0; i < links.length; i++) addEdge(links[i][0], links[i][1], .008 + .006 * Math.min(6, links[i][2]));
   var E = edges.length, epos = new Float32Array(E * 6);
   for (i = 0; i < E; i++) {
@@ -845,11 +925,12 @@ function build(data) {
 
   // 이름표 — 많이 오간 사람은 늘 보이고, 나머지는 메일이 오갈 때 떠오른다
   labels.textContent = '';
-  var order = [];
-  for (i = 1; i < n; i++) order.push(i);
-  order.sort(function (a, b) { return vol[b] - vol[a]; });
+  var order = [], shown = 0;
+  for (i = 1; i < nR; i++) if (!nodes[i].bot) order.push(i);       // 자동 발송·테두리 자리는 이름표가 늘 뜨지 않는다
+  order.sort(function (a, b) { return sc[b] - sc[a]; });
   s.always = new Uint8Array(n); s.always[0] = 1;
-  for (i = 0; i < order.length && i < 9; i++) if (!nodes[order[i]].bot && !nodes[order[i]].oth) s.always[order[i]] = 1;
+  for (i = 0; i < order.length && shown < 9; i++, shown++) s.always[order[i]] = 1;
+  s.leanTop = lean(function (q) { return s.always[q] === 1; });
   s.lb = []; s.lbOp = new Float32Array(n).fill(-1);
   for (i = 0; i < n; i++) {
     var lb = el('div', 'gx-lb' + (i === 0 ? ' me' : nodes[i].bot || nodes[i].oth ? ' bot' : ''), nodes[i].n);
@@ -876,7 +957,8 @@ function build(data) {
   var ob = data.obs || {};
   obsBox.textContent = ob.recv ? '별 ' + ob.stars + ' · 테두리 ' + (n - nR) + '자리에 ' + ob.tail + '명, 받은 메일의 ' +
     Math.round(ob.tail_mails / ob.recv * 100) + '%(' + ob.tail_mails + '통) · 내 주소 없는 수신 ' + ob.noaddr +
-    '통 · 안 그린 주소 ' + ob.passers + '개' : '';
+    '통 · 안 그린 주소 ' + ob.passers + '개 · 쏠림 전체 ' + s.lean.toFixed(2) + ' / 가까운 ' + shown + '명 ' +
+    s.leanTop.toFixed(2) : '';
   S = s;
   T = 0; pSend = 0; pLand = 0; ended = false; sel = null; hover = null;
   card.hidden = true; ticker.textContent = '';

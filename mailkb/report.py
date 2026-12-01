@@ -433,6 +433,9 @@ def _intensity(recv: int, sent: int, last_seen: str, today: str) -> float:
     return recv * 1.0 + sent * 0.5
 
 
+intensity = _intensity      # 공개 이름 — 메일 은하(galaxy)가 별의 순위·거리에 같은 공식을 쓴다
+
+
 def rank_people(store, cfg, window_weeks: int = 26, limit: int = 50) -> list[dict]:
     """인물 랜딩 — 최근 window_weeks 주 교류 강도순. 봇·자동발송(ignore/blocked)만
     제외하고 외부 협력사는 남긴다(도시에 대상). 각 원소: addr·name·recv·sent·
