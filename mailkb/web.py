@@ -2395,6 +2395,26 @@ def render_galaxy_page(cfg) -> str:
                       skin=cfg.opt("web", "skin", default=_DEFAULT_SKIN))
 
 
+_GX_ID_RX = re.compile(r"[0-9]{1,12}\Z")     # str.isdigit() 은 '²' 도 숫자라 한다 — int() 가 터진다
+
+
+def _galaxy_handle(store, cfg, tid: str, src: str, undo: bool) -> str:
+    """혜성 카드의 [처리함]/[되돌리기] — CLI `waiting --done/--undo` 와 같은 기록이다.
+
+    돌려주는 말(화면이 이 낱말로만 판단한다): done(내렸다) · none(내 답을 기다리는
+    요청이 아니다) · changed(화면이 본 요청 src 가 지금 열린 요청과 다르다 — 그 사이
+    새 요청이 왔다) · undone(되돌렸다). done·undone 말고는 아무것도 바꾸지 않는다.
+    되돌리기도 src 를 본다 — 화면이 내린 요청과 지금 내려가 있는 요청이 다르면 changed.
+    """
+    if not _GX_ID_RX.match(tid or ""):
+        return "none"
+    if not _GX_ID_RX.match(src or ""):
+        return "none"                     # 무엇을 보고 눌렀는지 모르면 내리지도 되돌리지도 않는다
+    if undo:
+        return actions.unhandle(store, int(tid), int(src))
+    return actions.handle(store, cfg, int(tid), int(src))[0]
+
+
 def _memo_new_form(quick: bool) -> str:
     """새 메모 입력 폼 — 새 메모 칸(m)과 /memo/new 화면이 같이 쓴다.
 
@@ -10952,6 +10972,28 @@ class _Handler(BaseHTTPRequestHandler):
                 token = _toggle_thread(store, self.cfg, int(tog.group(1)), tog.group(2))
                 body = token.encode("utf-8")
                 self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return                                # finally 가 store.close()
+            tog = re.match(r"^/stats/galaxy/(done|undo)$", path)
+            if tog:                                   # 메일 은하의 혜성 카드 [처리함]/[되돌리기]
+                # 실패를 303 으로 돌려보내면 안 된다 — fetch 가 따라가 200 을 받고, 화면은
+                # 아무것도 안 바뀌었는데 "되돌렸습니다"라고 한다(독립 검토에서 나옴).
+                # 잠겼으면 503, 그 밖의 실패는 500 — 화면은 정해진 낱말만 성공으로 본다.
+                code = 200
+                try:
+                    body = _galaxy_handle(
+                        store, self.cfg, (form.get("tid") or [""])[0].strip(),
+                        (form.get("src") or [""])[0].strip(),
+                        tog.group(1) == "undo").encode("utf-8")
+                except sqlite3.OperationalError as e:
+                    locked = "lock" in str(e).lower() or "busy" in str(e).lower()
+                    code, body = (503, b"busy") if locked else (500, b"error")
+                except Exception:
+                    code, body = 500, b"error"
+                self.send_response(code)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()

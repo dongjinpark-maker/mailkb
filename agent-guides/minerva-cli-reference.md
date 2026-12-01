@@ -275,6 +275,7 @@ AI 산출은 넣지 않는다). 두 명령 모두 그 스레드의 내 노트·�
 | `review [--date --ai]` | 일간 회고 — vault 에 파일을 쓴다. `--ai` 는 3콜 고정(보통 1~4분 · 바쁜 날 최대 10분) |
 | `weekly [--weeks --ai]` | 주간 보고 — **`--ai` 없이도** vault 에 파일을 쓴다 |
 | `hide <스레드ID> [--undo]` | 표시·추적 판정이 바뀌고 **AI 재료에서도 빠진다**(아래) |
+| `waiting --done <번호…>` · `--undo <번호…\|all>` · `--done-older [일] --yes` | 그 스레드의 열린 요청을 '처리함'으로 내린다(메일은 그대로, 새 요청이 오면 다시 열림) — 주간 보고의 '내 차례'·메일 은하의 혜성에서 빠진다. **인자 없는 `waiting` 과 `--dismissed`, `--yes` 없는 `--done-older` 는 읽기만 한다** |
 | `block` / `unblock <주소>` | 로컬 차단 목록 변경 (Outlook 수신 규칙은 안 만든다) |
 | `open <번호>` / `attach <스레드ID>` | Windows Outlook 을 연다 / 첨부를 vault 에 저장 |
 | `serve [--port --open --app]` | 장기 실행 로컬 웹 서버 |

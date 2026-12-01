@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import platform
+import re
+import sqlite3
 import sys
 import threading
 import time
@@ -685,6 +687,178 @@ def cmd_weekly(args) -> None:
     print(f"\n저장됨: {path}")
 
 
+def cmd_waiting(args) -> None:
+    """내 답을 기다리는 스레드 — 목록·처리함·되돌리기.
+
+    판정은 주간 보고의 '내 차례'·메일 은하의 혜성과 같다(actions.waiting). 답장을
+    보내면 저절로 닫히지만, 회의·구두로 끝낸 것은 닫을 길이 없어 계속 쌓인다 —
+    '처리함'은 그 요청 메일 한 통에 "더 답할 필요 없음" 표시를 남긴다. 메일은
+    그대로이고, 같은 스레드에 새 요청이 오면 다시 열린다.
+
+    쓰는 동작은 셋(--done · --undo · --done-older --yes)뿐이고 한 번에 하나만 받는다
+    (argparse 배타 그룹) — 여러 개를 섞으면 하나가 조용히 이기던 것을 막는다.
+    """
+    if args.yes and args.done_older is None:
+        raise SystemExit("--yes 는 --done-older 와 함께 씁니다")
+    if args.today:
+        try:
+            date.fromisoformat(args.today)
+        except ValueError:
+            raise SystemExit(f"--today 는 YYYY-MM-DD 로 주십시오: {args.today}")
+    # 번호는 **쓰기 전에** 전부 읽는다 — `--done 123 abc` 가 123 을 내린 뒤 죽으면 안 된다
+    done_ids = [_tid(x) for x in (args.done or [])]
+    undo_ids = [_tid(x) for x in (args.undo or []) if args.undo != ["all"]]
+    cfg = config_mod.load(args.home)
+    store = _store(cfg)
+    cap = actions.stale_days(cfg)
+
+    def line(tid, days, who, subject):
+        return f"  #{tid:<6} {days:>4}일째  {(who or '')[:14]:<14}  {subject or '(제목 없음)'}"
+
+    def who(a):
+        return a.sender_name or (a.sender_addr or "").split("@")[0]
+
+    def label(tid, a):                      # 무엇을 건드렸는지 보이게 — 번호만 찍으면 오타를 못 알아챈다
+        return f"#{tid} {a.subject or '(제목 없음)'} · {who(a) or '?'} · {(a.sent_on or '')[:10]}"
+
+    if args.undo:
+        gone = actions.dismissed(store)
+        by = {d["tid"]: d for d in gone}
+        ids, skipped = undo_ids, 0
+        if args.undo == ["all"]:
+            # all 은 되돌린 뒤 이 명령으로 **다시 내릴 수 있는 것만**. 예전 화면의 ✕ 가 내린
+            # 확인 후보·숨긴 스레드는 되돌리면 --done 이 받지 않아 한 방향 길이 된다.
+            ids = [t for t in by if actions.would_wait(store, cfg, t)]
+            skipped = len(by) - len(ids)
+        n = 0
+        with _locked_ok("되돌리기"):
+            for tid in ids:
+                again = actions.would_wait(store, cfg, tid)
+                if actions.unhandle(store, tid) == "undone":
+                    n += 1
+                    print(f"되돌림 #{tid} {by[tid]['subject'] or '(제목 없음)'}"
+                          + ("" if again else " — 확인 후보·숨긴 스레드라 이 명령으로 다시 내릴 수는 없습니다"))
+                else:
+                    print(f"#{tid} 처리함으로 내린 요청이 아닙니다 — 바꾸지 않았습니다")
+        print(f"되돌림 {n}개")
+        if skipped:
+            print(f"건너뜀 {skipped}개 — 예전 화면에서 내린 확인 후보·숨긴 스레드입니다(되돌리면 다시 "
+                  "내릴 수 없습니다). 그래도 되돌리려면 번호를 직접 주십시오: mailkb waiting --dismissed")
+        if n < len(ids):
+            raise SystemExit(1)                         # 못 한 것이 있으면 0 으로 끝내지 않는다
+        return
+    if args.done:
+        n = 0
+        with _locked_ok("처리함"):
+            for tid in done_ids:
+                res, a = actions.handle(store, cfg, tid)
+                n += res == "done"
+                print(("처리함 " + label(tid, a) + " — 새 요청이 오면 다시 열립니다") if res == "done"
+                      else f"#{tid} 내 답을 기다리는 요청이 아닙니다 — 바꾸지 않았습니다(번호를 확인하십시오)")
+        if n < len(done_ids):
+            raise SystemExit(1)
+        return
+    if args.dismissed:
+        rows = actions.dismissed(store)
+        print(f"처리함으로 내린 요청 {len(rows)}개")
+        for d in rows:
+            print(f"  #{d['tid']:<6} {(d['sent_on'] or '')[:10]}  "
+                  f"{(d['sender_name'] or d['sender_addr'] or '')[:14]:<14}  {d['subject'] or '(제목 없음)'}")
+        if rows:
+            print("되돌리기: mailkb waiting --undo <번호…>   ·   전부: mailkb waiting --undo all")
+        return
+
+    items = actions.waiting(store, cfg, args.today)
+    if args.done_older is not None:
+        if args.done_older is _DAYS_FROM_CONFIG:        # 날수 생략 = 설정값
+            days = cap
+            if days <= 0:
+                raise SystemExit("날수를 주십시오 (예: --done-older 21) — 설정 "
+                                 "review.queue_max_days 가 0(상한 없음)이라 기본값이 없습니다")
+        else:
+            try:
+                days = int(args.done_older)
+            except ValueError:
+                raise SystemExit(f"날수가 아닙니다: {args.done_older}")
+            if days <= 0:
+                # 음수를 '생략'으로 읽으면 --done-older -5 --yes 가 묵은 것 전부를 내린다
+                raise SystemExit(f"날수는 1 이상이어야 합니다: {args.done_older} — 아무것도 바꾸지 않았습니다")
+        target = [w for w in items if w["days"] > days]
+        print(f"{days}일 넘게 묵은 요청 {len(target)}개" + ("" if target else " — 내릴 것이 없습니다"))
+        for w in sorted(target, key=lambda w: -w["days"]):
+            print(line(w["tid"], w["days"], who(w["act"]), w["act"].subject))
+        if not target:
+            return
+        if not args.yes:
+            print(f"\n아직 아무것도 바꾸지 않았습니다. 이 {len(target)}개를 처리함으로 내리려면 "
+                  "같은 명령에 --yes 를 붙이십시오.")
+            return
+        n = 0
+        with _locked_ok("처리함"):
+            for w in target:
+                n += actions.handle(store, cfg, w["tid"], w["act"].source_id)[0] == "done"
+        print(f"\n처리함 {n}개 — 메일은 그대로이고, 새 요청이 오면 다시 열립니다.\n"
+              "되돌리기: mailkb waiting --undo <번호…>   ·   전부: mailkb waiting --undo all")
+        if n < len(target):
+            # 목록을 만든 뒤 상태가 바뀐 것(답장을 보냈거나 새 요청이 왔다)은 내리지 않는다
+            print(f"내리지 않은 것 {len(target) - n}개 — 그 사이 상태가 바뀌었습니다. "
+                  "mailkb waiting 으로 다시 확인하십시오.")
+            raise SystemExit(1)
+        return
+
+    live = [w for w in items if not (cap > 0 and w["days"] > cap)]
+    old = [w for w in items if cap > 0 and w["days"] > cap]
+    print(f"내 답을 기다리는 스레드 {len(live)}개"
+          + (f" · {cap}일 넘게 묵은 것 {len(old)}개" if old else ""))
+    for w in live:
+        print(line(w["tid"], w["days"], who(w["act"]), w["act"].subject))
+    if old:
+        print(f"\n── {cap}일 넘게 묵은 것 (메일 은하에는 그리지 않습니다) ──")
+        for w in old:
+            print(line(w["tid"], w["days"], who(w["act"]), w["act"].subject))
+    if items:
+        print("\n보기: mailkb thread <번호>   ·   처리함: mailkb waiting --done <번호…>"
+              + (f"   ·   묵은 것 한꺼번에: mailkb waiting --done-older {cap}" if old else ""))
+    n_done = len(actions.dismissed(store))
+    if n_done:
+        print(f"처리함으로 내린 것 {n_done}개 — mailkb waiting --dismissed")
+
+
+# --done-older 에 날수를 안 준 표시. 빈 문자열로 두면 `--done-older "$DAYS" --yes` 에서
+# 변수가 비었을 때 '생략'으로 읽혀 묵은 것 전부가 내려간다 — 낱말로는 만들 수 없는 값으로.
+_DAYS_FROM_CONFIG = object()
+
+
+def _tid(text: str) -> int:
+    """'#1234'·'1234' 둘 다 받는다 — 목록이 # 을 붙여 보여 주므로 그대로 붙여 넣게.
+
+    ASCII 숫자 12자리까지만. int() 는 '１２'(전각)·'1_2' 도 받고, 40자리 수는 여기서는
+    통과했다가 **앞의 번호를 내린 뒤** SQLite 에서 OverflowError 로 죽었다."""
+    m = re.fullmatch(r"#?([0-9]{1,12})", str(text), re.ASCII)
+    if not m:
+        raise SystemExit(f"스레드 번호가 아닙니다: {text}")
+    return int(m.group(1))
+
+
+class _locked_ok:
+    """쓰는 동안 DB 가 잠겨 있으면(동기화 중) 원문 오류 대신 할 일을 말하고 1 로 끝낸다.
+
+    앞서 커밋된 것은 그대로 남는다 — 어디까지 됐는지는 바로 위에 찍힌 줄들이 말한다."""
+
+    def __init__(self, what: str):
+        self.what = what
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is sqlite3.OperationalError and (
+                "lock" in str(exc).lower() or "busy" in str(exc).lower()):
+            raise SystemExit(f"{self.what}을 끝내지 못했습니다 — 다른 작업(동기화 등)이 DB 를 쓰는 중입니다. "
+                             "위에 찍힌 것까지만 반영됐습니다. 잠시 뒤 다시 실행하십시오.")
+        return False
+
+
 def cmd_hide(args) -> None:
     cfg = config_mod.load(args.home)
     _store(cfg).hide_thread(args.thread_id, not args.undo)
@@ -1248,6 +1422,19 @@ def main(argv: list[str] | None = None) -> None:
     w.add_argument("page", help="주제 이름 또는 페이지 파일")
     w.add_argument("--today", help="YYYY-MM-DD")
     sp.set_defaults(fn=cmd_wiki)
+
+    sp = sub.add_parser("waiting", help="내 답을 기다리는 스레드 — 목록·처리함(답할 필요 없음)·되돌리기")
+    one = sp.add_mutually_exclusive_group()            # 쓰는 동작은 한 번에 하나만
+    one.add_argument("--done", nargs="+", metavar="번호", help="이 스레드들의 요청을 처리함으로 내린다")
+    one.add_argument("--undo", nargs="+", metavar="번호",
+                     help="처리함 되돌리기 (all = 처리함으로 내린 것 전부 — 예전 화면의 ✕ 로 내린 것 포함)")
+    one.add_argument("--done-older", nargs="?", const=_DAYS_FROM_CONFIG, metavar="일",
+                     help="이 날수 넘게 묵은 요청을 한꺼번에 내린다(값 생략 = review.queue_max_days). "
+                          "먼저 목록만 보여 주고, --yes 가 있어야 실행한다")
+    one.add_argument("--dismissed", action="store_true", help="처리함으로 내린 요청 목록")
+    sp.add_argument("--yes", action="store_true", help="--done-older 를 실제로 실행")
+    sp.add_argument("--today", help="YYYY-MM-DD")
+    sp.set_defaults(fn=cmd_waiting)
 
     sp = sub.add_parser("hide", help="스레드 숨김 (목록·추적·AI 프롬프트 제외, 새 메일 오면 자동 해제)")
     sp.add_argument("thread_id", type=int)

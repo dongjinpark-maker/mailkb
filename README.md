@@ -274,6 +274,7 @@ ask 와 diagnose 는 그 자체가 AI 명령이니 내가 요청할 때만 실�
 | `doctor` | **사전 점검** — 환경·Outlook·수집 폴더 범위·설정·DB·AI 경로. 수집 전에 30초로 '이 PC 에서 되는가' 를 답한다 | ✗ |
 | `diagnose [--backend]` | 진단 — 스레딩·본문품질(인용 절단 실패 의심·재절단 백업)·요약 커버리지·**AI 백엔드 시험 호출**(역할이 쓰는 백엔드마다 1회 — 기본 설정이면 sonnet·opus 둘. `--backend` 로 하나만) | ✓ |
 | `block` · `unblock` · `hide` | 발신자 제외 · 스레드 숨김(목록·추적·**AI 프롬프트**에서 제외) | ✗ |
+| `waiting [--done 번호… \| --undo 번호…\|all \| --done-older [일] --yes \| --dismissed]` | 내 답을 기다리는 스레드 목록 · **처리함**(답할 필요 없음 — 메일은 그대로, 새 요청이 오면 다시 열림) · 묵은 것 한꺼번에 내리기(`--yes` 없이는 목록만) | ✗ |
 | `open <번호>` · `attach <스레드ID>` | Outlook 원문 열기 · 첨부 추출 (Windows) | ✗ |
 | `serve [--port --open --app]` | Minerva 웹 UI | ✗ |
 

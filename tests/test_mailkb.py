@@ -22612,7 +22612,7 @@ class TestMemo(unittest.TestCase):
 class TestGalaxy(unittest.TestCase):
     """메일 은하(/stats/galaxy) — 통계에서 여는 '지난 메일 흐름 다시 보기'.
 
-    재미를 위한 화면이라 **새 판정을 만들지 않는다**: 혜성은 스레드 상세의 요청 칩과
+    재미를 위한 화면이라 **새 판정을 만들지 않는다**: 혜성은 주간 보고의 '내 차례'와
     같은 판정기(actions.classify_threads 의 REQUIRED)이고, 나머지는 메일 머리글뿐이다.
     자료는 요청 때마다 DB 에서 만든다(저장 없음).
     """
@@ -22718,7 +22718,7 @@ class TestGalaxy(unittest.TestCase):
 
         실제 메일함에서 석 달 전 요청이 계속 내 둘레를 돌았다. 상한은 개입 큐와 같은
         설정(review.queue_max_days, 기본 21일, 0 = 없음)이고, 판정은 그대로다 — 스레드
-        상세의 칩은 남는다. 뺀 수는 화면에 적는다(조용히 빼지 않는다).
+        화면에는 이 판정의 표시가 없다(2026-07-30 에 걷어냄). 뺀 수는 화면에 적는다.
         """
         want = {tid for tid, a in actions.classify_threads(self.store, self.cfg).items()
                 if a.level == actions.REQUIRED}
@@ -22733,12 +22733,450 @@ class TestGalaxy(unittest.TestCase):
         d = self._build(today="2026-12-01")
         self.assertEqual({w["tid"] for w in d["wait"]}, want)
         self.assertEqual(d["wait_old"], 0)
-        # 판정기는 건드리지 않았다 — 칩은 날짜로 사라지지 않는다
+        # 판정기는 건드리지 않았다 — 주간 보고의 '내 차례'는 날짜로 사라지지 않는다
         self.assertEqual({tid for tid, a in actions.classify_threads(self.store, self.cfg).items()
                           if a.level == actions.REQUIRED}, want)
         js = self.galaxy.JS                                        # 문자열 고정(동작 확인이 아니다)
         self.assertIn("'일 넘게 묵은 요청 ' + D.wait_old", js)
         self.assertIn("'일 넘게 묵은 ' + D.wait_old + '개는 뺌'", js)
+
+    # ── 처리함: 내 답을 기다리는 요청을 하나씩(또는 묵은 것 한꺼번에) 내린다 (2026-12-01) ──
+    # 답장을 보내면 요청은 저절로 닫히지만 회의·구두로 끝낸 것은 닫을 길이 없어 계속 쌓였다.
+    # 해제 화면(스레드 칩의 ✕, CLI act)은 2026-07-30 에 걷어냈고 저장 기능만 남아 있었다 —
+    # CLI `waiting` 과 은하의 혜성 카드가 그 기록을 다시 쓴다(사용자 결정).
+
+    def _tid_of(self, mid):
+        return self.store.db.execute(
+            "SELECT thread_id FROM messages WHERE message_id=?", (f"<{mid}@t>",)).fetchone()[0]
+
+    def _tid_of_home(self, home, mid):
+        db = Store(Path(home) / "db.sqlite", [ME], ["김도현"])
+        try:
+            return db.db.execute("SELECT thread_id FROM messages WHERE message_id=?",
+                                 (f"<{mid}@t>",)).fetchone()[0]
+        finally:
+            db.close()
+
+    def test_waiting_list_is_shared_and_handled_requests_leave_every_view(self):
+        tid = self._tid_of("g1")
+        w = actions.waiting(self.store, self.cfg, "2026-07-06")
+        self.assertEqual([(x["tid"], x["days"], x["hot"]) for x in w], [(tid, 5, True)])
+        self.assertEqual(actions.dismissed(self.store), [])
+        d0 = self._build()
+        self.assertEqual(d0["obs"]["handled"], 0)
+        src = d0["wait"][0]["src"]                                 # 화면이 실어 보내는 '본 요청'
+        self.assertEqual(src, w[0]["act"].source_id)
+
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(tid), str(src), False), "done")
+        self.assertEqual(actions.waiting(self.store, self.cfg, "2026-07-06"), [])
+        d = self._build()
+        self.assertEqual((d["wait"], d["obs"]["handled"]), ([], 1))
+        self.assertEqual([x["tid"] for x in actions.dismissed(self.store)], [tid])
+        # 메일은 그대로다 — 숨김과 다르다
+        self.assertEqual(len(d["mails"]), 4)
+        self.assertNotIn(tid, self.store.hidden_thread_ids())
+
+        # 같은 스레드에 새 요청이 오면 다시 열린다(해제는 요청 메일 한 통에 걸린다)
+        self.store.ingest([MailRecord(
+            message_id="<g1b@t>", subject="RE: 예산안 검토 요청", sender_name="kim",
+            sender_addr="kim@corp.example", to=[ME], cc=[], sent_on="2026-07-05T09:00:00",
+            body_text="김도현님, 수정본 다시 검토 부탁드립니다. 내일까지 회신 바랍니다.",
+            in_reply_to="<g1@t>", references=["<g1@t>"])])
+        self.assertEqual(self._tid_of("g1b"), tid)
+        self.assertEqual([x["tid"] for x in actions.waiting(self.store, self.cfg, "2026-07-06")], [tid])
+        self.assertEqual(actions.dismissed(self.store), [])        # 효력이 사라진 해제는 목록에 없다
+        d = self._build()
+        self.assertEqual(d["obs"]["handled"], 0)                   # 세지도 않는다
+        # 낡은 기록(예전 요청에 걸린 것)은 되돌리기가 건드리지 않는다
+        stale = [tuple(r) for r in self.store.db.execute(
+            "SELECT thread_id, source_id, dismiss_action FROM action_overrides")]
+        self.assertEqual(stale, [(tid, src, 1)])
+        self.assertEqual(actions.unhandle(self.store, tid), "none")
+        self.assertEqual([tuple(r) for r in self.store.db.execute(
+            "SELECT thread_id, source_id, dismiss_action FROM action_overrides")], stale)
+        # 기록은 '그 요청 메일'일 때만 — 확인과 기록이 한 문장이다
+        self.assertFalse(self.store.dismiss_action_at(tid, src))   # 지금 열린 것은 새 요청이다
+        self.assertFalse(self.store.dismiss_action_at(999999, src))
+        self.assertEqual([tuple(r) for r in self.store.db.execute(
+            "SELECT thread_id, source_id, dismiss_action FROM action_overrides")], stale)
+        # 화면이 예전 요청을 본 채로 누르면 내리지 않는다 — 새 요청은 아직 보지 않았다
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(tid), str(src), False),
+                         "changed")
+        self.assertEqual([x["tid"] for x in actions.waiting(self.store, self.cfg, "2026-07-06")], [tid])
+        src2 = d["wait"][0]["src"]
+        self.assertNotEqual(src2, src)
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(tid), str(src2), False), "done")
+        # 되돌리기도 '내가 내린 그 요청'일 때만 — 낡은 카드의 [되돌리기]가 다른 요청을 열지 않는다
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(tid), str(src), True), "changed")
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(tid), "", True), "none")
+        self.assertEqual([x["src"] for x in actions.dismissed(self.store)], [src2])
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(tid), str(src2), True), "undone")
+        self.assertEqual([x["tid"] for x in actions.waiting(self.store, self.cfg, "2026-07-06")], [tid])
+        self.assertEqual(self.store.db.execute(
+            "SELECT COUNT(*) FROM action_overrides").fetchone()[0], 0)
+        # 목록은 최근 것 먼저
+        self.store.ingest([MailRecord(
+            message_id="<w2@t>", subject="일정 확인 요청", sender_name="lee",
+            sender_addr="lee@corp.example", to=[ME], cc=[], sent_on="2026-07-06T08:00:00",
+            body_text="김도현님, 일정 확인 부탁드립니다. 회신 바랍니다.")])
+        self.assertEqual([(x["tid"], x["days"]) for x in actions.waiting(self.store, self.cfg, "2026-07-08")],
+                         [(self._tid_of("w2"), 2), (tid, 3)])
+        src = inspect.getsource(self.web._Handler.do_POST)
+        self.assertIn('re.match(r"^/stats/galaxy/(done|undo)$", path)', src)
+        self.assertLess(src.index("same_origin("), src.index("/stats/galaxy/(done|undo)"))
+
+    def test_handle_refuses_anything_but_the_request_the_user_saw(self):
+        """독립 검토(2026-12-01)에서 나온 것 — 쓰는 길은 사용자가 고른 것만 건드린다.
+
+        store.dismiss_signal 은 열린 요청이면 무엇이든 내린다(확인 후보·숨긴 스레드까지).
+        번호를 잘못 치면 엉뚱한 스레드가 조용히 내려갔고, 화면을 열어 둔 사이 같은
+        스레드에 새 요청이 오면 보지도 않은 그 요청이 내려갔다.
+        """
+        g1 = self._tid_of("g1")
+        src = actions.evaluate_thread(self.store, self.cfg, g1).source_id
+        self.store.ingest([MailRecord(                             # 참조로 받은 요청 = 확인 후보
+            message_id="<mb@t>", subject="자료 검토 요청", sender_name="park",
+            sender_addr="park@corp.example", to=["lee@corp.example"], cc=[ME],
+            sent_on="2026-07-04T10:00:00", body_text="검토 부탁드립니다. 회신 바랍니다.")])
+        maybe, hidden = self._tid_of("mb"), self._tid_of("g5")
+        self.assertEqual(actions.evaluate_thread(self.store, self.cfg, maybe).level, actions.MAYBE)
+        self.assertTrue(self.store.dismiss_signal(hidden, "action") is not None)   # 숨긴 스레드에도 열린 요청은 있다
+        self.store.restore_signal(hidden)
+
+        def rows():
+            return self.store.db.execute(
+                "SELECT thread_id, dismiss_action, dismiss_deadline FROM action_overrides "
+                "ORDER BY thread_id").fetchall()
+        for tid in (maybe, hidden, self._tid_of("g2"), 999999):
+            self.assertEqual(actions.handle(self.store, self.cfg, tid)[0], "none", tid)
+        self.assertEqual(actions.handle(self.store, self.cfg, g1, src + 1)[0], "changed")
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(g1), "", False), "none")
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(g1), str(src + 1), False),
+                         "changed")
+        for bad in ("²", "1" * 30, "1; DROP", "-1", ""):       # isdigit() 은 '²' 도 숫자라 한다
+            self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, bad, str(src), False), "none")
+            self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(g1), bad, False), "none")
+            self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, bad, "", True), "none")
+        self.assertEqual([tuple(r) for r in rows()], [])            # 여기까지 아무것도 안 바뀌었다
+
+        # ⏰ 만 해제한 기록은 처리함·되돌리기가 건드리지 않는다
+        self.assertTrue(self.store.dismiss_signal(g1, "deadline"))
+        self.assertEqual(actions.unhandle(self.store, g1), "none")  # 처리함을 누른 적이 없다
+        self.assertEqual([tuple(r) for r in rows()], [(g1, 0, 1)])
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(g1), str(src), False), "done")
+        self.assertEqual([tuple(r) for r in rows()], [(g1, 1, 1)])
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(g1), str(src), True), "undone")
+        self.assertEqual([tuple(r) for r in rows()], [(g1, 0, 1)])
+        self.assertEqual(self.web._galaxy_handle(self.store, self.cfg, str(g1), str(src), True), "none")
+        self.assertEqual([x["tid"] for x in actions.waiting(self.store, self.cfg, "2026-07-06")], [g1])
+        # 실패를 다른 화면으로 넘기지 않는다 — 잠겼으면 503, 화면은 정해진 낱말만 성공으로 본다
+        src_post = inspect.getsource(self.web._Handler.do_POST)
+        self.assertIn('code, body = (503, b"busy") if locked else (500, b"error")', src_post)
+        js = self.galaxy.JS                                        # 문자열 고정(동작 확인이 아니다)
+        self.assertIn("if (!WORDS[word]) throw new Error(", js)
+        self.assertIn("if (r.status === 503) throw new Error(", js)
+        self.assertIn("if (g !== dataGen) { stale = true; return; }", js)
+        self.assertIn("'&src=' + encodeURIComponent(w.src || '')", js)
+
+    def _post(self, home, method, path, body="", origin="http://127.0.0.1:8765"):
+        """소켓 없이 요청 한 건을 처리기에 통과시킨다 — (상태 줄, 본문)."""
+        from mailkb import config as cfgmod
+        old = self.web._Handler.cfg
+        self.addCleanup(setattr, self.web._Handler, "cfg", old)
+        self.web._Handler.cfg = cfgmod.load(home)
+        head = {"Host": "127.0.0.1:8765", "Origin": origin, "X-Requested-With": "fetch",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Length": str(len(body.encode()))}
+        raw = (f"{method} {path} HTTP/1.1\r\n"
+               + "".join(f"{k}: {v}\r\n" for k, v in head.items()) + "\r\n" + body).encode()
+        h = self.web._Handler.__new__(self.web._Handler)
+        h.rfile, h.wfile = io.BytesIO(raw), io.BytesIO()
+        h.client_address, h.server, h.request = ("127.0.0.1", 1), None, None
+        h.log_message = lambda *a, **k: None
+        h.handle_one_request()
+        top, _, text = h.wfile.getvalue().partition(b"\r\n\r\n")
+        return top.split(b"\r\n")[0].decode().split(" ", 1)[1], text.decode("utf-8", "replace")
+
+    def test_post_route_answers_in_words_and_never_redirects_a_failure(self):
+        """경로를 실제로 통과시켜 본다 — 낱말과 상태 코드가 화면이 믿는 전부다.
+
+        (처음에는 do_POST 를 소스 문자열로만 고정했다. done 과 undo 를 바꿔 끼우거나
+        다른 폼 칸을 읽어도 통과했다 — 독립 검토에서 나옴.)
+        """
+        home = self.tmp.name
+        # 스레드 번호와 요청 메일 번호가 다른 경우를 만든다(첫 메일만 있는 스레드는 둘이 같다)
+        self.store.ingest([MailRecord(
+            message_id="<g1d@t>", subject="RE: 예산안 검토 요청", sender_name="kim",
+            sender_addr="kim@corp.example", to=[ME], cc=[], sent_on="2026-07-05T09:00:00",
+            body_text="김도현님, 수정본 다시 검토 부탁드립니다. 내일까지 회신 바랍니다.",
+            in_reply_to="<g1@t>", references=["<g1@t>"])])
+        tid = self._tid_of("g1")
+        src = actions.evaluate_thread(self.store, self.cfg, tid).source_id
+        self.assertNotEqual(tid, src)                              # 둘을 바꿔 보내면 드러난다
+        d = self._build()
+        self.assertIn((tid, src), [(w["tid"], w["src"]) for w in d["wait"]])
+        self.store.close()
+        (Path(home) / "db.sqlite").write_bytes((Path(home) / "t.sqlite").read_bytes())
+        (Path(home) / "config.toml").write_text(
+            f'my_addresses = ["{ME}"]\nmy_names = ["김도현"]\nignore_senders = ["noreply"]\n'
+            '[filters]\ninternal_domains = ["corp.example"]\n', encoding="utf-8")
+        self.store = Store(Path(home) / "t.sqlite", [ME], ["김도현"])
+
+        def rows():                         # Store 로 열지 않는다 — 설정이 달라 파생 상태를 다시 쓰게 된다
+            db = sqlite3.connect(str(Path(home) / "db.sqlite"))
+            try:
+                return [tuple(r) for r in db.execute(
+                    "SELECT thread_id, source_id, dismiss_action FROM action_overrides")]
+            finally:
+                db.close()
+        good = f"tid={tid}&src={src}"
+        # 읽기 요청·남의 출처·뒤바뀐 번호는 아무것도 바꾸지 않는다
+        self.assertTrue(self._post(home, "GET", f"/stats/galaxy/done?{good}")[0].startswith("404"))
+        self.assertTrue(self._post(home, "POST", "/stats/galaxy/done", good,
+                                   origin="http://evil.example")[0].startswith("403"))
+        self.assertEqual(self._post(home, "POST", "/stats/galaxy/done", f"tid={src}&src={tid}"),
+                         ("200 OK", "none"))
+        self.assertEqual(self._post(home, "POST", "/stats/galaxy/undo", good), ("200 OK", "none"))
+        self.assertEqual(rows(), [])
+        self.assertEqual(self._post(home, "POST", "/stats/galaxy/done", good), ("200 OK", "done"))
+        self.assertEqual(rows(), [(tid, src, 1)])
+        self.assertEqual(self._post(home, "POST", "/stats/galaxy/done", f"tid={tid}&src={src + 1}"),
+                         ("200 OK", "none"))                       # 이미 내린 것 — 더 내릴 것이 없다
+        self.assertEqual(self._post(home, "POST", "/stats/galaxy/undo", f"tid={tid}&src={src + 1}"),
+                         ("200 OK", "changed"))
+        self.assertEqual(rows(), [(tid, src, 1)])
+        self.assertEqual(self._post(home, "POST", "/stats/galaxy/undo", good), ("200 OK", "undone"))
+        self.assertEqual(rows(), [])
+        # 잠겨 있으면 503 — 다른 화면으로 넘기지 않는다(넘기면 fetch 가 따라가 200 을 받는다)
+        lock = sqlite3.connect(str(Path(home) / "db.sqlite"), timeout=1)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(Store, "UI_WRITE_WAIT_MS", 150):
+                status, text = self._post(home, "POST", "/stats/galaxy/done", good)
+        finally:
+            lock.rollback()
+            lock.close()
+        self.assertEqual((status[:3], text), ("503", "busy"))
+        self.assertEqual(rows(), [])
+
+    def test_a_deadline_dismissal_on_an_old_request_is_not_carried_to_a_new_one(self):
+        g1 = self._tid_of("g1")
+        a = actions.evaluate_thread(self.store, self.cfg, g1)
+        self.assertTrue(self.store.dismiss_signal(g1, "deadline"))  # 예전 요청의 ⏰ 만 해제
+        self.store.ingest([MailRecord(
+            message_id="<g1c@t>", subject="RE: 예산안 검토 요청", sender_name="kim",
+            sender_addr="kim@corp.example", to=[ME], cc=[], sent_on="2026-07-05T09:00:00",
+            body_text="김도현님, 수정본 다시 검토 부탁드립니다. 내일까지 회신 바랍니다.",
+            in_reply_to="<g1@t>", references=["<g1@t>"])])
+        b = actions.evaluate_thread(self.store, self.cfg, g1)
+        self.assertNotEqual(a.source_id, b.source_id)
+        self.assertEqual(actions.handle(self.store, self.cfg, g1, b.source_id)[0], "done")
+        self.assertEqual([tuple(r) for r in self.store.db.execute(
+            "SELECT thread_id, source_id, dismiss_action, dismiss_deadline FROM action_overrides")],
+            [(g1, b.source_id, 1, 0)])                             # 새 요청의 ⏰ 는 해제된 적이 없다
+
+    def test_undo_all_skips_what_could_not_be_handled_again(self):
+        """예전 화면의 ✕ 는 확인 후보의 요청도 내렸다 — 그런 기록은 되돌리면 다시 내릴 길이 없다."""
+        from mailkb import cli
+        home = self.tmp.name
+        g1 = self._tid_of("g1")
+        self.store.ingest([MailRecord(
+            message_id="<mb@t>", subject="자료 검토 요청", sender_name="park",
+            sender_addr="park@corp.example", to=["lee@corp.example"], cc=[ME],
+            sent_on="2026-07-04T10:00:00", body_text="검토 부탁드립니다. 회신 바랍니다.")])
+        maybe = self._tid_of("mb")
+        self.assertEqual(actions.evaluate_thread(self.store, self.cfg, maybe).level, actions.MAYBE)
+        self.assertTrue(self.store.dismiss_signal(maybe, "action"))     # 예전 ✕ 가 남긴 기록
+        self.assertEqual(actions.handle(self.store, self.cfg, g1)[0], "done")
+        self.assertTrue(actions.would_wait(self.store, self.cfg, g1))
+        self.assertFalse(actions.would_wait(self.store, self.cfg, maybe))
+        self.assertFalse(actions.would_wait(self.store, self.cfg, 999999))
+        self.store.close()
+        (Path(home) / "db.sqlite").write_bytes((Path(home) / "t.sqlite").read_bytes())
+        (Path(home) / "config.toml").write_text(
+            f'my_addresses = ["{ME}"]\nmy_names = ["김도현"]\nignore_senders = ["noreply"]\n'
+            '[filters]\ninternal_domains = ["corp.example"]\n', encoding="utf-8")
+        self.store = Store(Path(home) / "t.sqlite", [ME], ["김도현"])
+
+        def run(*argv):
+            buf = io.StringIO()
+            code = 0
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    cli.main(["--home", home, "waiting", *argv])
+                except SystemExit as e:
+                    code = e.code if e.code is not None else 0
+            return code, buf.getvalue()
+
+        def left():                         # Store 로 열지 않는다 — 설정이 달라 파생 상태를 다시 쓰게 된다
+            db = sqlite3.connect(str(Path(home) / "db.sqlite"))
+            try:
+                return sorted(r[0] for r in db.execute(
+                    "SELECT thread_id FROM action_overrides WHERE dismiss_action=1"))
+            finally:
+                db.close()
+        code, out = run("--undo", "all")
+        self.assertEqual(code, 0)
+        self.assertIn("되돌림 1개", out)
+        self.assertIn("건너뜀 1개", out)
+        self.assertEqual(left(), [maybe])                          # 다시 내릴 수 없는 것은 남긴다
+        code, out = run("--undo", str(maybe))                      # 번호를 직접 주면 되돌린다 — 알리고
+        self.assertEqual(code, 0)
+        self.assertIn("다시 내릴 수는 없습니다", out)
+        self.assertEqual(left(), [])
+        # 번호는 쓰기 전에 전부 본다 — 40자리 수·전각 숫자는 번호가 아니다
+        for bad in ("1" * 40, "１２", "1_2", "-3"):
+            code, out = run("--done", str(g1), bad)
+            self.assertNotEqual(code, 0, bad)
+            self.assertEqual(left(), [], bad)
+        # 한꺼번에 내리다가 일부가 안 내려가면 조용히 0 으로 끝내지 않는다
+        with mock.patch.object(actions, "handle", lambda *a, **k: ("changed", None)):
+            code, out = run("--done-older", "21", "--yes", "--today", "2026-08-30")
+        self.assertEqual(code, 1)
+        self.assertIn("내리지 않은 것 1개", out)
+        self.assertEqual(left(), [])
+        # 잠겨 있으면 원문 오류 대신 할 일을 말한다
+        lock = sqlite3.connect(str(Path(home) / "db.sqlite"), timeout=1)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(Store, "BUSY_TIMEOUT_MS", 150, create=True):
+                code, out = run("--done", str(g1))
+        finally:
+            lock.rollback()
+            lock.close()
+        self.assertIn("DB 를 쓰는 중", str(code))
+        self.assertEqual(left(), [])
+
+    def test_old_requests_are_listed_for_the_card_and_capped(self):
+        d = self._build(today="2026-07-23")                        # 22일째 — 혜성에서는 내린다
+        self.assertEqual(d["wait"], [])
+        g1 = self._tid_of("g1")
+        self.assertEqual(d["wait_old_list"], [
+            {"tid": g1, "src": actions.evaluate_thread(self.store, self.cfg, g1).source_id,
+             "s": "예산안 검토 요청", "d": 22, "who": "kim"}])
+        self.store.ingest([MailRecord(
+            message_id="<w3@t>", subject="일정 확인 요청", sender_name="lee",
+            sender_addr="lee@corp.example", to=[ME], cc=[], sent_on="2026-07-04T08:00:00",
+            body_text="김도현님, 일정 확인 부탁드립니다. 회신 바랍니다.")])
+        d = self._build(today="2026-08-10")
+        self.assertEqual([w["d"] for w in d["wait_old_list"]], [37, 40])   # 덜 묵은 것부터
+        with mock.patch.object(self.galaxy, "OLD_LIST", 1):
+            d = self._build(today="2026-08-10")
+        # 수는 그대로, 목록만 줄인다 — 남기는 쪽은 덜 묵은 것
+        self.assertEqual((d["wait_old"], [w["d"] for w in d["wait_old_list"]]), (2, [37]))
+        # src 는 스레드 번호가 아니라 **요청 메일**의 번호다(답장으로 온 요청이면 둘이 다르다)
+        self.store.ingest([MailRecord(
+            message_id="<g1e@t>", subject="RE: 예산안 검토 요청", sender_name="kim",
+            sender_addr="kim@corp.example", to=[ME], cc=[], sent_on="2026-07-05T09:00:00",
+            body_text="김도현님, 수정본 다시 검토 부탁드립니다. 내일까지 회신 바랍니다.",
+            in_reply_to="<g1@t>", references=["<g1@t>"])])
+        d = self._build(today="2026-08-30")
+        w = next(w for w in d["wait_old_list"] if w["tid"] == g1)
+        self.assertEqual(w["src"], actions.evaluate_thread(self.store, self.cfg, g1).source_id)
+        self.assertNotEqual(w["src"], g1)
+
+    def test_cli_waiting_lists_handles_and_bulk_needs_yes(self):
+        from mailkb import cli
+        home = self.tmp.name
+        tid = self._tid_of("g1")
+        self.store.close()
+        (Path(home) / "db.sqlite").write_bytes((Path(home) / "t.sqlite").read_bytes())
+        (Path(home) / "config.toml").write_text(
+            f'my_addresses = ["{ME}"]\nmy_names = ["김도현"]\nignore_senders = ["noreply"]\n'
+            '[filters]\ninternal_domains = ["corp.example"]\n', encoding="utf-8")
+        self.store = Store(Path(home) / "t.sqlite", [ME], ["김도현"])
+
+        def run(*argv):
+            buf = io.StringIO()
+            self._code = 0
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    cli.main(["--home", home, "waiting", *argv])
+                except SystemExit as e:
+                    self._code = e.code if e.code is not None else 0
+            return buf.getvalue()
+
+        def refused(*argv):                 # 거절 = 0 이 아닌 종료 + 아무것도 안 바뀜
+            before = overrides()
+            run(*argv)
+            self.assertNotEqual(self._code, 0, argv)
+            self.assertEqual(overrides(), before, argv)
+
+        def overrides():
+            db = Store(Path(home) / "db.sqlite", [ME], ["김도현"])
+            try:
+                return db.db.execute(
+                    "SELECT COUNT(*) FROM action_overrides WHERE dismiss_action=1").fetchone()[0]
+            finally:
+                db.close()
+
+        out = run("--today", "2026-07-06")
+        self.assertIn("내 답을 기다리는 스레드 1개", out)
+        self.assertIn(f"#{tid}", out)
+        self.assertIn("예산안 검토 요청", out)
+        self.assertNotIn("묵은 것", out)
+        # 묵은 것은 따로 보여 주고, 한꺼번에 내리는 명령을 알려 준다
+        out = run("--today", "2026-08-30")
+        self.assertIn("내 답을 기다리는 스레드 0개 · 21일 넘게 묵은 것 1개", out)
+        self.assertIn("mailkb waiting --done-older 21", out)
+        # 한꺼번에: --yes 없이는 목록만 — 아무것도 바꾸지 않는다
+        out = run("--done-older", "--today", "2026-08-30")
+        self.assertIn("21일 넘게 묵은 요청 1개", out)
+        self.assertIn("아직 아무것도 바꾸지 않았습니다", out)
+        self.assertEqual(overrides(), 0)
+        # 상한 안의 것은 건드리지 않는다 — 딱 그 날수째도 안 내린다('넘게')
+        out = run("--done-older", "30", "--yes", "--today", "2026-07-06")
+        self.assertIn("내릴 것이 없습니다", out)
+        self.assertIn("내릴 것이 없습니다", run("--done-older", "21", "--yes", "--today", "2026-07-22"))
+        self.assertEqual(overrides(), 0)
+        # 음수·0 을 '생략'으로 읽으면 묵은 것 전부가 내려간다 — 거절하고 아무것도 안 바꾼다
+        # 빈 값도 마찬가지다 — `--done-older "$DAYS" --yes` 에서 변수가 비어 있던 경우
+        for bad in (("--done-older", "-5"), ("--done-older=-30",), ("--done-older", "0"),
+                    ("--done-older", "abc"), ("--done-older", ""), ("--done-older=",)):
+            refused(*bad, "--yes", "--today", "2026-08-30")
+        # 쓰는 동작을 섞으면 하나가 조용히 이기던 것 — 받지 않는다
+        for mixed in (("--done", str(tid), "--undo", str(tid)), ("--undo", "all", "--done-older", "1", "--yes"),
+                      ("--dismissed", "--done", str(tid)), ("--yes",)):
+            refused(*mixed)
+        # 번호는 쓰기 전에 전부 읽는다 — 앞의 것을 내린 뒤 죽지 않는다
+        refused("--done", str(tid), "abc")
+        refused("--today", "nope")
+        self.assertEqual(overrides(), 0)
+        out = run("--done-older", "--yes", "--today", "2026-08-30")
+        self.assertIn("처리함 1개", out)
+        self.assertEqual(overrides(), 1)
+        self.assertIn("내 답을 기다리는 스레드 0개", run("--today", "2026-08-30"))
+        self.assertIn(f"#{tid}", run("--dismissed"))
+        # 되돌리기 — 번호(# 붙여도 된다)와 all
+        self.assertIn("되돌림 1개", run("--undo", f"#{tid}"))
+        self.assertEqual(overrides(), 0)
+        out = run("--done", str(tid))
+        self.assertIn("처리함", out)
+        self.assertIn("예산안 검토 요청", out)                      # 무엇을 내렸는지 보인다
+        self.assertEqual(self._code, 0)
+        self.assertIn("내 답을 기다리는 요청이 아닙니다", run("--done", "999999"))
+        self.assertEqual(self._code, 1)                             # 못 한 것이 있으면 0 으로 끝내지 않는다
+        self.assertEqual(overrides(), 1)
+        # --undo all 은 처리함만 되돌린다 — 다른 스레드의 ⏰ 해제는 그대로
+        g5 = self._tid_of_home(home, "g5")
+        db = Store(Path(home) / "db.sqlite", [ME], ["김도현"])
+        try:
+            self.assertTrue(db.dismiss_signal(g5, "deadline"))
+            self.assertTrue(db.dismiss_signal(tid, "deadline"))     # 같은 행에 ⏰ 해제도 얹는다
+        finally:
+            db.close()
+        self.assertIn("되돌림 1개", run("--undo", "all"))
+        self.assertEqual(overrides(), 0)
+        db = Store(Path(home) / "db.sqlite", [ME], ["김도현"])
+        try:
+            self.assertEqual(sorted(tuple(r) for r in db.db.execute(
+                "SELECT thread_id, dismiss_action, dismiss_deadline FROM action_overrides")),
+                sorted([(g5, 0, 1), (tid, 0, 1)]))
+        finally:
+            db.close()
+        self.assertIn("처리함으로 내린 요청이 아닙니다", run("--undo", str(g5)))
+        self.assertEqual(self._code, 1)
+        refused("--done", "abc")
 
     def test_window_is_anchored_on_the_last_mail_not_today(self):
         # 통계와 같은 기준 — 며칠 동기화를 쉬었어도 빈 화면이 되지 않는다.
@@ -22863,7 +23301,7 @@ class TestGalaxy(unittest.TestCase):
         js = self.galaxy.JS
         self.assertIn("for (var it = 0; it < 380; it++)", js)              # 360 + 마무리 20회
         self.assertIn("f = (cx * pos[i * 3] + cz * pos[i * 3 + 2]) / d;", js)   # 가운데 맞춤은 방향으로만
-        self.assertIn("'개 · 쏠림 전체 ' + s.lean.toFixed(2) + ' / 가까운 '", js)  # 추측 말고 숫자로
+        self.assertIn("'개 · 쏠림 전체 ' + S.lean.toFixed(2)", js)        # 추측 말고 숫자로
 
     def test_each_person_keeps_their_strongest_neighbours(self):
         """사람마다 **가장 가까운** 사람을 꼽는다 — 약한 쪽을 꼽아도 통과하던 빈틈을 막는다."""
@@ -23035,9 +23473,11 @@ class TestGalaxy(unittest.TestCase):
         for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
                        "eval(", "new Function", "http://", "https://", "localStorage"):
             self.assertNotIn(banned, js, banned)
-        # 서버에 묻는 곳은 넷뿐 — 자료(data-src)·/latest·/syncmin·/autosync
+        # 서버에 묻는 곳 — 자료(data-src)·/latest·/syncmin·/autosync, 그리고 처리함/되돌리기
         self.assertEqual(set(re.findall(r"fetch\('([^'?]*)", js)),
-                         {"/latest", "/syncmin", "/autosync"})
+                         {"/latest", "/syncmin", "/autosync", "/stats/galaxy/"})
+        self.assertEqual(set(re.findall(r"handle\('([a-z]+)'", js)), {"done", "undo"})
+        self.assertEqual(js.count("fetch('/stats/galaxy/' + verb"), 1)
         self.assertEqual(js.count("fetch(root.dataset.src"), 1)
         # 바뀌었을 때만 다시 받는다 — 주기적으로 자료 전체를 받던 시제품으로 돌아가지 않게
         self.assertNotIn("setInterval(refresh", js)

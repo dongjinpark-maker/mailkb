@@ -30,7 +30,7 @@ AI 코딩 에이전트가 먼저 읽는 문서. 무엇을 만들고 있는지는
    ```
    호출 0      init · sync · ls · search · show · thread · review · weekly
                note · audit · noise · stats · block · unblock · hide · open
-               attach · serve · doctor · ask --history · ask --show · ask --context
+               attach · serve · doctor · waiting · ask --history · ask --show · ask --context
                wiki scan · wiki check · wiki status · wiki report · wiki leak · wiki freeze · wiki unfreeze
    플래그로    search --ai · review --ai · weekly --ai
    플래그 없이 ask <질문> · ask --person · thread-diag · person-diag · diagnose

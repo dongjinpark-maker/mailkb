@@ -2354,6 +2354,42 @@ class Store:
             "DELETE FROM action_overrides WHERE thread_id=?", (thread_id,))
         self.db.commit()
 
+    def dismiss_action_at(self, thread_id: int, source_id: int) -> bool:
+        """'처리함' — 이 스레드의 열린 요청이 **바로 그 메일(source_id)일 때만** 내린다.
+
+        한 문장으로 확인과 기록을 같이 한다. dismiss_signal 은 기록 직전에 열린 요청을
+        다시 읽으므로, 판정(actions.evaluate_thread)과 기록 사이에 동기화가 끼어들면
+        보지도 않은 새 요청이 내려간다. 같은 요청에 걸린 ⏰ 해제는 그대로 둔다.
+        """
+        cur = self.db.execute(
+            "INSERT INTO action_overrides"
+            "(thread_id, source_id, dismiss_action, dismiss_deadline) "
+            "SELECT s.thread_id, s.action_source_id, 1, COALESCE(("
+            "  SELECT o.dismiss_deadline FROM action_overrides o "
+            "  WHERE o.thread_id = s.thread_id AND o.source_id = s.action_source_id), 0) "
+            "FROM thread_state s "
+            "WHERE s.thread_id = ? AND s.action_source_id = ? AND s.action_source_id > 0 "
+            "ON CONFLICT(thread_id) DO UPDATE SET "
+            "source_id=excluded.source_id, dismiss_action=1, "
+            "dismiss_deadline=excluded.dismiss_deadline",
+            (thread_id, source_id))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def restore_action(self, thread_id: int) -> bool:
+        """'처리함'(dismiss_action)만 되돌린다 — ⏰ 만 해제한 기록은 그대로 둔다.
+
+        restore_signal 은 행을 통째로 지워 ⏰ 해제까지 함께 되살린다. 둘 다 0 이 된
+        행만 지운다. 바꾼 것이 있으면 True."""
+        cur = self.db.execute(
+            "UPDATE action_overrides SET dismiss_action=0 "
+            "WHERE thread_id=? AND dismiss_action=1", (thread_id,))
+        self.db.execute(
+            "DELETE FROM action_overrides "
+            "WHERE thread_id=? AND dismiss_action=0 AND dismiss_deadline=0", (thread_id,))
+        self.db.commit()
+        return cur.rowcount > 0
+
     def set_mail_flag(self, message_id: int, on: bool) -> None:
         """수동 플래그(중요 표시)를 **메일 하나**에 설정/해제 (2026-09-02).
 

@@ -2,7 +2,7 @@
 
 사람은 별, 메일은 보낸 사람에서 받는 사람으로 나는 빛줄기, 내 답을 기다리는
 스레드는 내 둘레를 도는 혜성이다. **재미를 위한 화면이다** — 새 정보를 만들지
-않는다. 혜성은 스레드 상세의 요청 칩과 같은 판정(actions.classify_threads 의
+않는다. 혜성은 주간 보고의 '내 차례'와 같은 판정(actions.classify_threads 의
 REQUIRED)이고, 나머지는 메일 머리글(보낸 사람·받는 사람·시각·제목)뿐이다. AI 호출 없음.
 
 - build()   요청 때마다 DB 에서 만드는 JSON. 따로 저장하는 것이 없다.
@@ -20,7 +20,7 @@ import collections
 import math
 import random
 import zlib
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 from . import actions, report
 
@@ -30,6 +30,7 @@ MAX_MAILS = 20000           # 한 응답에 싣는 메일 상한
 TOP_PEOPLE = 48             # 이름을 달고 별로 서는 사람 수
 RIM_SLOTS = 64              # 테두리 자리 수 — 별이 못 된 사람은 주소로 정해지는 자리에 묶인다
 MAX_WAIT = 60               # 혜성 상한
+OLD_LIST = 100              # 묵어서 안 그린 요청을 카드 목록에 싣는 상한
 LINKS_PER = 3               # 배치용 이웃 선 — 사람마다 가장 가까운 몇 명까지
 LINK_FLOOR = 1.0            # 이웃으로 치는 최소 몫(둘이 주고받은 메일 한 통 = 1)
 PAIR_CAP = 12               # 한 메일에서 쌍을 세는 사람 수 상한(쌍은 제곱으로 는다) — 넘으면 고르게 뽑는다
@@ -100,7 +101,8 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
            메일은 나에게 온 메일이다(통계의 '받은 메일'과 같은 기준).
     obs    화면의 ?fps=1 계기에 찍는 관측값(별 수, 꼬리의 몫, 내 주소 없는 수신 등).
     wait   내 답을 기다리는 스레드 = 공통 판정기의 REQUIRED 중 review.queue_max_days
-           (기본 21일) 안의 것(최대 MAX_WAIT). 더 묵어 뺀 수는 wait_old.
+           (기본 21일) 안의 것(최대 MAX_WAIT). 더 묵어 뺀 수는 wait_old, 그 목록은
+           wait_old_list(내 별의 카드에서 펼쳐 하나씩 '처리함'으로 내린다).
     links  같은 메일에 함께 나온 사람 쌍(배치용) — 사람마다 가장 가까운 LINKS_PER 명.
 
     기준 시각은 통계와 같이 **마지막 메일**이다(오늘이 아니다) — 며칠 동기화를
@@ -113,7 +115,7 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
     if not last:
         return {"nodes": [{"n": me}], "mails": [], "wait": [], "links": [],
                 "t0": "", "days": days or 30, "cut": 0, "wait_more": 0,
-                "wait_old": 0, "wait_days": 0,
+                "wait_old": 0, "wait_days": 0, "wait_old_list": [],
                 "rim": RIM_SLOTS, "obs": {}}
     end = _dt(last)
     if days not in SPANS:
@@ -232,51 +234,50 @@ def build(store, cfg, days: int | None = None, today: str | None = None) -> dict
                 for b in ppl[i + 1:]:
                     pair[(a, b)] += share
 
-    # 혜성 — 스레드 상세의 요청 칩과 **같은 판정기**를 쓴다(actions.classify_threads 의
+    # 혜성 — 주간 보고의 '내 차례'와 **같은 판정기**를 쓴다(actions.classify_threads 의
     # REQUIRED). 따로 세면 화면마다 숫자가 갈린다. 숨김·수동 해제(✕)는 판정기가 이미
     # NONE 으로 내린다. 그중 **너무 오래 묵은 것은 그리지 않는다** — 주간 보고의 '내 차례'
     # (개입 큐)와 같은 상한(review.queue_max_days, 기본 21일, 0 = 상한 없음)이다. 석 달 전
     # 요청이 계속 내 둘레를 돌면 지금 살아 있는 공이 묻힌다(사용자 지적, 2026-12-01).
-    # 스레드 상세의 칩은 그대로 남는다 — 판정을 바꾸는 것이 아니라 이 그림에서만 내린다.
+    # 판정을 바꾸는 것이 아니라 이 그림에서만 내린다. (스레드 화면에는 이 판정의 표시가
+    # 없다 — 2026-07-30 에 걷어냈다. 처음에 '요청 칩과 같다'고 적은 것은 틀린 서술이었다.)
     # 조용히 빼지 않는다: 뺀 수를 wait_old 로 싣고 화면이 적는다.
-    today_d = date.fromisoformat((today or date.today().isoformat())[:10])
-    req = [a for a in actions.classify_threads(store, cfg).items()
-           if a[1].level == actions.REQUIRED]
-    max_days = int(cfg.opt("review", "queue_max_days", default=21) or 0)
-
-    def _age(act) -> int:
-        try:
-            return max(0, (today_d - _dt(act.sent_on).date()).days)
-        except ValueError:
-            return 0
-
+    max_days = actions.stale_days(cfg)
+    req = actions.waiting(store, cfg, today)      # CLI `waiting` 과 같은 목록
     n_all = len(req)
-    if max_days > 0:
-        req = [kv for kv in req if _age(kv[1]) <= max_days]
+    old = [w for w in req if max_days > 0 and w["days"] > max_days]
+    req = [w for w in req if not (max_days > 0 and w["days"] > max_days)]
     # 나를 지목했거나 내가 끼어 있는 것 먼저, 그다음 최근 것 — 상한에서 잘리는 쪽은 묵은 단체 요청.
-    req.sort(key=lambda kv: (not (kv[1].named or kv[1].participated or kv[1].kind == "decide"),
-                             _age(kv[1])))
+    req.sort(key=lambda w: (not w["hot"], w["days"]))
     wait = []
-    for tid, act in req[:MAX_WAIT]:
+    for w in req[:MAX_WAIT]:
+        act = w["act"]
         try:
             # 요청이 이 기간보다 먼저 왔으면 -1 — 재생 첫 장면부터 떠 있다.
             m = max(-1, int((_dt(act.sent_on) - t_first).total_seconds() // 60))
         except ValueError:
             m = -1
-        wait.append({"tid": tid, "s": (act.subject or "")[:60], "m": m, "d": _age(act),
+        wait.append({"tid": w["tid"], "src": act.source_id,
+                     "s": (act.subject or "")[:60], "m": m, "d": w["days"],
                      "p": _named(node((act.sender_addr or "").lower()), first_rim),
-                     "hot": 1 if (act.named or act.participated or act.kind == "decide") else 0})
+                     "hot": 1 if w["hot"] else 0})
+    # 묵어서 안 그린 것 — 내 별의 카드에서 펼쳐 하나씩 처리한다(가까운 것부터, 상한 OLD_LIST).
+    old_list = [{"tid": w["tid"], "src": w["act"].source_id,
+                 "s": (w["act"].subject or "")[:60], "d": w["days"],
+                 "who": w["act"].sender_name or (w["act"].sender_addr or "").split("@")[0]}
+                for w in old[:OLD_LIST]]
 
     return {
         "nodes": nodes, "mails": mails, "wait": wait,
         "links": _links(pair),
         "t0": t_first.isoformat(timespec="minutes"), "days": days,
         "cut": MAX_MAILS if cut else 0, "wait_more": max(0, len(req) - MAX_WAIT),
-        "wait_old": n_all - len(req), "wait_days": max_days,
+        "wait_old": n_all - len(req), "wait_days": max_days, "wait_old_list": old_list,
         "rim": RIM_SLOTS,
         # 관측값 — 남의 메일함에서 "별이 모자란가"를 추측하지 않고 이 숫자로 정한다.
         "obs": {"stars": len(keep), "tail": len(tail), "tail_mails": n_tail, "recv": n_recv,
-                "noaddr": n_noaddr, "passers": len(set(vol) - talked)},
+                "noaddr": n_noaddr, "passers": len(set(vol) - talked),
+                "handled": len(actions.dismissed(store))},
     }
 
 
@@ -361,6 +362,25 @@ CSS = """
 #gx-root .gx-go { display: inline-block; margin-top: 10px; color: #ffd98a; font-weight: 600;
   text-decoration: none; }
 #gx-root .gx-go:hover { text-decoration: underline; color: #ffe6ad; }
+#gx-root .gx-btn { display: inline-block; height: 28px; margin: 10px 0 0 12px; padding: 0 10px; border-radius: 7px;
+  font-size: 12px; border: 1px solid rgba(255,255,255,.22); background: #141824; color: #dfe6f2; cursor: pointer;
+  white-space: nowrap; vertical-align: baseline; }
+#gx-root .gx-cl + .gx-btn { margin-left: 0; }
+#gx-root .gx-btn:hover { border-color: rgba(255,255,255,.45); color: #fff; background: #1b2030; }
+#gx-root .gx-btn:disabled { opacity: .5; cursor: default; }
+#gx-root .gx-btn:focus-visible { outline: 2px solid #7fb2ff; outline-offset: 2px; }
+#gx-root .gx-btn.sm { height: 22px; margin: 0; padding: 0 7px; font-size: 11.5px; }
+#gx-root .gx-olist { max-height: 230px; overflow: auto; margin-top: 8px; border-top: 1px solid rgba(255,255,255,.12); }
+#gx-root .gx-orow { display: flex; align-items: center; gap: 8px; padding: 6px 0;
+  border-bottom: 1px solid rgba(255,255,255,.07); }
+#gx-root .gx-orow > div { flex: 1 1 auto; min-width: 0; }
+#gx-root .gx-orow a { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: #e9edf5; text-decoration: none; font-size: 12.5px; }
+#gx-root .gx-orow a:hover { text-decoration: underline; }
+#gx-root .gx-orow span { color: #8f9ab0; font-size: 11.5px; }
+#gx-root .gx-orow.done a { opacity: .45; text-decoration: line-through; }
+#gx-root .gx-orow a:focus-visible { outline: 2px solid #7fb2ff; outline-offset: 1px; }
+#gx-root .gx-cl.dim { margin-top: 8px; color: #8f9ab0; font-size: 11.5px; }
 #gx-root .gx-x { position: absolute; right: 8px; top: 6px; width: 24px; height: 24px; padding: 0;
   border: 0; border-radius: 6px; background: transparent; color: #aab4c8; font-size: 16px; line-height: 1;
   cursor: pointer; }
@@ -390,7 +410,8 @@ JS = r"""/* 메일 은하(/stats/galaxy) — WebGL2, 의존 없음.
  * CSP(script-src 'self', connect-src 'self') 아래에서 자산으로 돈다 — 인라인
  * 스크립트·외부 라이브러리·eval 이 없다. **메일 제목·이름은 textContent 로만 넣는다**
  * (남이 쓴 글이라 HTML 로 해석되는 자리에 넣으면 그대로 주입 통로다).
- * 화면 확인용 주소 인자: ?t=0..1(그 지점부터) · ?pause=1 · ?fps=1(프레임 계기) · ?mine=1(내 메일만).
+ * 화면 확인용 주소 인자: ?t=0..1(그 지점부터) · ?pause=1 · ?fps=1(프레임 계기) · ?mine=1(내 메일만)
+ * · ?sel=me|c0(내 별 또는 n번째 혜성의 카드를 열어 둔다).
  */
 (function () {
 'use strict';
@@ -973,14 +994,11 @@ function build(data) {
     left = endT; s.dayT.push(endT);
   }
 
-  var ob = data.obs || {};
-  obsBox.textContent = ob.recv ? '별 ' + ob.stars + ' · 테두리 ' + (n - nR) + '자리에 ' + ob.tail + '명, 받은 메일의 ' +
-    Math.round(ob.tail_mails / ob.recv * 100) + '%(' + ob.tail_mails + '통) · 내 주소 없는 수신 ' + ob.noaddr +
-    '통 · 안 그린 주소 ' + ob.passers + '개 · 쏠림 전체 ' + s.lean.toFixed(2) + ' / 가까운 ' + shown + '명 ' +
-    s.leanTop.toFixed(2) : '';
+  s.shown = shown;
   S = s;
+  obsText();
   T = 0; pSend = 0; pLand = 0; ended = false; sel = null; hover = null;
-  card.hidden = true; ticker.textContent = '';
+  card.hidden = true; oldOpen = false; ticker.textContent = '';
   tgt[0] = tgt[1] = tgt[2] = 0;
   if (spanSel.value !== String(data.days)) spanSel.value = String(data.days);
   s.tail = data.cut ? ' · 메일이 많아 최근 ' + data.cut.toLocaleString() + '통만 그렸습니다' : '';
@@ -990,7 +1008,14 @@ function build(data) {
   playing = !(REDUCED || QS.get('pause') === '1');
   if (REDUCED) seek(s.DUR);
   updBtn();
+  if (!hooked) {                                   // 화면 확인용 — 처음 한 번만 카드를 연다
+    hooked = true;
+    var qs = QS.get('sel') || '';
+    if (qs === 'me') select({k: 'n', i: 0});
+    else if (/^c[0-9]+$/.test(qs) && s.comets[+qs.slice(1)]) select({k: 'c', i: +qs.slice(1)});
+  }
 }
+var hooked = false;
 
 function dispose(s) {
   s.bufs.forEach(function (b) { gl.deleteBuffer(b); });
@@ -1118,11 +1143,150 @@ function describe(h) {
   var w = S.comets[h.i].d;
   return (w.s || '(제목 없음)') + ' · ' + (w.p > 0 ? name(w.p) + ' · ' : '') + w.d + '일째';
 }
+/* 처리함 — 그 요청에 "더 답할 필요 없음" 표시를 남긴다(CLI `waiting --done` 과 같은 기록).
+   답장을 보내면 요청은 저절로 닫히지만, 회의·구두로 끝낸 것은 닫을 길이 없어 계속 돈다.
+   메일은 그대로이고, 같은 스레드에 새 요청이 오면 다시 뜬다. 되돌릴 수 있다.
+   서버의 답은 낱말 하나다 — done · none · changed · undone. **그 낱말일 때만** 성공으로
+   본다(상태 코드만 보면, 실패가 다른 화면으로 넘겨져 200 이 온 것도 성공이 된다). */
+var oldOpen = false, dataGen = 0;
+var WORDS = {done: 1, none: 1, changed: 1, undone: 1};
+function handle(verb, w) {
+  return fetch('/stats/galaxy/' + verb, {method: 'POST', credentials: 'same-origin',
+    headers: {'X-Requested-With': 'fetch', 'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'tid=' + encodeURIComponent(w.tid) + '&src=' + encodeURIComponent(w.src || '')}).then(function (r) {
+    if (r.status === 503) throw new Error('다른 작업이 저장하는 중입니다 — 잠시 뒤 다시 눌러 주십시오');
+    if (!r.ok) throw new Error('서버 응답 ' + r.status);
+    return r.text();
+  }).then(function (word) {
+    if (!WORDS[word]) throw new Error('서버가 알 수 없는 답을 보냈습니다');
+    if (word === 'done' || word === 'undone') dataGen++;        // 그 전에 떠난 자료 요청은 낡았다
+    return word;
+  });
+}
+function reloadKeep() {                   // 자료를 다시 받아 같은 자리·같은 시각으로 돌아온다
+  var k = {yaw: yaw, pitch: pitch, dist: dist, T: T, playing: playing, ended: ended}, g = dataGen;
+  return getJson(D.days).then(function (data) {
+    // 받는 사이 또 무언가를 내렸으면 이 자료는 낡았다. 버리기만 하면 아무도 다시 그리지
+    // 않아 내린 혜성이 남는다(독립 검토에서 나옴) — 다시 받는다.
+    if (g !== dataGen) return reloadKeep();
+    build(data); yaw = k.yaw; pitch = k.pitch; dist = k.dist;
+    seek(k.ended ? S.DUR : Math.min(k.T, S.DUR)); playing = k.playing && !k.ended; updBtn();
+  });
+}
+function title(w) { return w.s || '(제목 없음)'; }
+function cardOpen(text) {
+  card.textContent = '';
+  var close = el('button', 'gx-x', '×'); close.type = 'button'; close.setAttribute('aria-label', '닫기');
+  close.addEventListener('click', function () { select(null); cv.focus(); });
+  card.appendChild(close);
+  card.appendChild(el('div', 'gx-ct', text));
+  card.hidden = false;
+}
+function redraw(then) {                   // 내린 뒤 다시 그리기 — 실패해도 '내렸다'는 사실은 말한다
+  return reloadKeep().then(then, function () {
+    then();
+    note('화면을 다시 그리지 못했습니다 — 새로 고치면 반영됩니다');
+  });
+}
+function cometDone(w) {                   // 혜성 카드의 [처리함]
+  var b = el('button', 'gx-btn', '처리함'); b.type = 'button';
+  b.title = '답할 필요가 없는 요청입니다 — 메일은 그대로 두고 여기서만 내립니다. 새 요청이 오면 다시 뜹니다.';
+  b.addEventListener('click', function () {
+    b.disabled = true;
+    handle('done', w).then(function (word) {
+      if (word === 'done') return redraw(function () { handled(w); });
+      return redraw(function () {
+        select(null); cv.focus();
+        note(word === 'changed' ? '그 사이 이 스레드에 새 요청이 왔습니다 — 내리지 않았습니다: ' + title(w)
+                                : '이미 닫힌 요청입니다: ' + title(w));
+      });
+    }).catch(function (e) { b.disabled = false; note('처리하지 못했습니다: ' + String(e && e.message || e)); });
+  });
+  return b;
+}
+function handled(w) {                     // 방금 내린 것 — 되돌릴 길을 바로 준다
+  var undo = el('button', 'gx-btn', '되돌리기'); undo.type = 'button';
+  undo.addEventListener('click', function () {
+    undo.disabled = true;
+    handle('undo', w).then(function (word) {
+      return redraw(function () {
+        select(null); cv.focus();
+        note(word === 'undone' ? '되돌렸습니다: ' + title(w) : '되돌릴 것이 없습니다: ' + title(w));
+      });
+    }).catch(function (e) { undo.disabled = false; note('되돌리지 못했습니다: ' + String(e && e.message || e)); });
+  });
+  sel = null; tgtGoal = [0, 0, 0];
+  cardOpen(title(w));
+  card.appendChild(el('div', 'gx-cl', '처리함으로 내렸습니다. 메일은 그대로이고, 새 요청이 오면 다시 뜹니다.'));
+  card.appendChild(undo);
+  undo.focus();                           // 카드를 새로 지었으니 자판 초점을 화면 안에 둔다
+}
+/* 묵어서 안 그린 요청 — 하나씩 열어 보고 내린다. 이쪽은 그림에 없는 것들이라 다시 그릴
+   필요가 없다: 줄을 그 자리에서 바꾸고(초점·스크롤이 그대로다) 같은 단추가 [되돌리기]가 된다. */
+function oldHeadText() { return D.wait_days + '일 넘게 묵은 요청 ' + D.wait_old + '개는 그리지 않았습니다.'; }
+function oldRow(w, head, data) {
+  var row = el('div', 'gx-orow'), left = el('div', null), b = el('button', 'gx-btn sm', ''); b.type = 'button';
+  var a = el('a', null, title(w)); a.href = '/thread/' + w.tid;
+  left.appendChild(a); left.appendChild(el('span', null, (w.who ? w.who + ' · ' : '') + w.d + '일째'));
+  row.appendChild(left); row.appendChild(b);
+  function paint() {
+    row.className = 'gx-orow' + (w.done ? ' done' : '');
+    b.textContent = w.done ? '되돌리기' : '처리함'; b.disabled = false;
+  }
+  function mark(done) {                   // 화면이 들고 있는 자료를 서버와 같게 — 머리글 숫자가 이것을 읽는다
+    w.done = done; D.wait_old += done ? -1 : 1;
+    if (D.obs) D.obs.handled = (D.obs.handled || 0) + (done ? 1 : -1);
+    head.textContent = oldHeadText(); obsText();
+  }
+  b.addEventListener('click', function () {
+    var undoing = !!w.done;
+    b.disabled = true;
+    handle(undoing ? 'undo' : 'done', w).then(function (word) {
+      // 답을 기다리는 사이 자료를 새로 받았으면(D !== data) 이 줄은 옛 목록의 것이다 —
+      // 새 자료의 숫자를 건드리지 않고 다시 받아 맞춘다.
+      if (D === data && word === 'done' && !undoing) mark(true);
+      else if (D === data && word === 'undone' && undoing) mark(false);
+      else if (D !== data && (word === 'done' || word === 'undone')) {
+        return redraw(function () { oldOpen = true; select({k: 'n', i: 0}); });
+      } else {
+        // 서버의 상태가 이 줄과 다르다(다른 곳에서 되돌렸거나, 닫혔거나, 새 요청이 왔다).
+        // 줄을 짐작으로 고쳐 쓰지 않는다 — 목록을 다시 받아 맞춘다.
+        return redraw(function () {
+          oldOpen = true; select({k: 'n', i: 0});
+          var first = card.querySelector('.gx-olist a'); if (first) first.focus();
+          // 알림은 다시 그린 **뒤에** 쓴다 — 다시 그릴 때 한 줄 소식이 비워진다
+          note(word === 'changed' ? '그 사이 이 스레드에 새 요청이 왔습니다 — 내리지 않았습니다: ' + title(w)
+               : undoing ? '되돌릴 것이 없습니다 — 목록을 다시 불러왔습니다: ' + title(w)
+               : '이미 닫힌 요청입니다 — 목록을 다시 불러왔습니다: ' + title(w));
+        });
+      }
+      paint(); b.focus();
+    }).catch(function (e) { b.disabled = false; note('처리하지 못했습니다: ' + String(e && e.message || e)); });
+  });
+  paint();
+  return row;
+}
+function oldList(head) {
+  var data = D;
+  var box = el('div', 'gx-olist'), list = D.wait_old_list || [], more = 0, i;
+  for (i = 0; i < list.length; i++) box.appendChild(oldRow(list[i], head, data));
+  for (i = 0; i < list.length; i++) if (!list[i].done) more++;
+  if (D.wait_old > more) box.appendChild(el('div', 'gx-cl', '그 밖 ' + (D.wait_old - more) + '개는 목록에 싣지 않았습니다.'));
+  box.appendChild(el('div', 'gx-cl dim', '한꺼번에 내리기: mailkb waiting --done-older ' + D.wait_days));
+  return box;
+}
+function obsText() {
+  var ob = D.obs || {};
+  obsBox.textContent = ob.recv ? '별 ' + ob.stars + ' · 테두리 ' + (S.n - S.nR) + '자리에 ' + ob.tail + '명, 받은 메일의 ' +
+    Math.round(ob.tail_mails / ob.recv * 100) + '%(' + ob.tail_mails + '통) · 내 주소 없는 수신 ' + ob.noaddr +
+    '통 · 안 그린 주소 ' + ob.passers + '개 · 처리함 ' + (ob.handled || 0) + '개 · 쏠림 전체 ' + S.lean.toFixed(2) +
+    ' / 가까운 ' + S.shown + '명 ' + S.leanTop.toFixed(2) : '';
+}
 function select(h) {
   sel = h; card.textContent = '';
-  if (!h) { card.hidden = true; tgtGoal = [0, 0, 0]; return; }
+  if (!h) { card.hidden = true; tgtGoal = [0, 0, 0]; oldOpen = false; return; }
   var close = el('button', 'gx-x', '×'); close.type = 'button'; close.setAttribute('aria-label', '닫기');
-  close.addEventListener('click', function () { select(null); });
+  close.addEventListener('click', function () { select(null); cv.focus(); });   // 초점을 화면 안에 둔다
   card.appendChild(close);
   var href = null, linkText = '';
   if (h.k === 'n') {
@@ -1131,8 +1295,19 @@ function select(h) {
     if (h.i === 0) {
       card.appendChild(el('div', 'gx-cl', '이 기간에 받은 메일 ' + S.recvAt[S.M] + '통 · 보낸 메일 ' + S.sentAt[S.M] + '통'));
       card.appendChild(el('div', 'gx-cl', '내 답을 기다리는 스레드 ' + (S.comets.length + (D.wait_more || 0)) + '개'));
-      if (D.wait_old) card.appendChild(el('div', 'gx-cl', D.wait_days + '일 넘게 묵은 요청 ' + D.wait_old +
-        '개는 그리지 않았습니다. 스레드 화면의 요청 표시는 그대로입니다.'));
+      if (D.wait_old || (D.wait_old_list || []).length) {
+        var head = el('div', 'gx-cl', oldHeadText());
+        card.appendChild(head);
+        if (oldOpen) card.appendChild(oldList(head));
+        else {
+          var more = el('button', 'gx-btn', '묵은 요청 보기'); more.type = 'button';
+          more.addEventListener('click', function () {
+            oldOpen = true; select({k: 'n', i: 0});
+            var first = card.querySelector('.gx-olist a'); if (first) first.focus();
+          });
+          card.appendChild(more);
+        }
+      }
     } else if (nd.oth) {
       card.appendChild(el('div', 'gx-cl', '메일이 적어 이 자리에 묶은 ' + nd.c + '명입니다.'));
       card.appendChild(el('div', 'gx-cl', '이 기간에 받은 메일 ' + S.fromThem[h.i] + '통 · 내가 보낸 메일 ' + S.toThem[h.i] + '통'));
@@ -1152,6 +1327,7 @@ function select(h) {
     tgtGoal = [0, 0, 0];
   }
   if (href) { var a = el('a', 'gx-go', linkText); a.href = href; card.appendChild(a); }
+  if (h.k === 'c' && S.comets[h.i].d.tid) card.appendChild(cometDone(S.comets[h.i].d));
   card.hidden = false;
 }
 
@@ -1332,6 +1508,10 @@ function toggleMine() { mineOnly = !mineOnly; updMine(); lastMove = clock; }
 mineBtn.addEventListener('click', toggleMine);
 root.addEventListener('keydown', function (e) {
   var tag = e.target && e.target.tagName;
+  // Esc 는 초점이 카드의 단추·링크에 있어도 카드를 닫는다(처리함을 누르면 초점이 카드 안에 남는다)
+  if (e.key === 'Escape' && S && !card.hidden && tag !== 'SELECT' && tag !== 'INPUT') {
+    e.preventDefault(); select(null); cv.focus(); return;
+  }
   if (tag === 'SELECT' || tag === 'INPUT' || tag === 'BUTTON' || tag === 'A' || !S) return;
   if (e.key === ' ') { e.preventDefault(); toggle(); }
   else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {            // 하루씩
@@ -1360,7 +1540,11 @@ function getJson(days) {
 }
 function load(days) {                    // days 없음 = 서버가 메일 양을 보고 기간을 고른다
   if (!root.dataset.src) return;
-  getJson(days).then(build).catch(function (e) {
+  var g = dataGen;
+  getJson(days).then(function (data) {
+    if (g !== dataGen) { load(days); return; }       // 받는 사이 무언가를 내렸다 — 낡은 자료로 그리지 않는다
+    build(data);
+  }).catch(function (e) {
     fail('메일 자료를 받지 못했습니다.', String(e && e.message || e));
   });
 }
@@ -1376,8 +1560,10 @@ function waitKey(d) { return d.wait.map(function (w) { return w.tid; }).join(','
 function refresh() {
   if (!S || !D) return;
   stale = false;
+  var g = dataGen;
   getJson(D.days).then(function (data) {
-    if (!S || !ended) { stale = true; return; }                        // 그새 다시 재생을 눌렀다
+    if (g !== dataGen) { stale = true; return; }                       // 그새 처리함을 눌렀다 — 이 자료는 낡았다
+    if (!S || !ended || !card.hidden) { stale = true; return; }        // 그새 다시 재생을 눌렀거나 카드를 열었다
     var lastAbs = S.base.getTime() + (S.M ? S.mm[S.M - 1] : 0) * 60000;
     var nb = parseLocal(data.t0).getTime(), first = -1, i;
     for (i = 0; i < data.mails.length; i++) if (nb + data.mails[i][0] * 60000 > lastAbs) { first = i; break; }
@@ -1395,7 +1581,9 @@ function checkFresh() {
     pollFail = 0;
     if (lastTok === null) { lastTok = tok; return; }                   // 첫 호출 = 기준선
     if (tok !== lastTok) { lastTok = tok; stale = true; }
-    if (stale && ended) refresh();
+    // 카드를 열어 둔 동안은 다시 그리지 않는다 — 다시 그리면 카드가 닫혀, 목록을 보며
+    // 하나씩 내리던 손이 끊긴다. 닫으면 다음 확인 때 받는다.
+    if (stale && ended && card.hidden) refresh();
   }).catch(function (e) {
     if (++pollFail === 3) note('새 메일 확인이 끊겼습니다: ' + String(e && e.message || e));
   });
