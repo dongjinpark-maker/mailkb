@@ -7492,6 +7492,146 @@ class TestHiddenAIExclusion(unittest.TestCase):
         self.assertNotIn("연봉 협상", joined)       # 제목(훑기 목록)도 없다
         self.assertEqual(res["state"], "근거 부족")
 
+    def test_follow_up_does_not_resend_quotes_of_a_thread_hidden_since(self):
+        # 답을 만든 **뒤에** 숨긴 스레드 — 이어 묻기는 새 AI 호출이라, 이전 답의
+        # 인용을 그대로 실으면 숨긴 원문이 프롬프트로 되돌아간다. 숨기지 않은
+        # 스레드의 인용과 이전 답변 문장은 그대로 남는다(이어 묻기의 연속성).
+        self.store.hide_thread(self.hid_tid, False)          # 처음엔 안 숨겼다
+        first = iter([
+            json.dumps({"action": "search", "queries": ["연봉", "양자화"]}),
+            json.dumps({"action": "read",
+                        "ids": [self.hid_mid, self.vis_mid]}),
+            json.dumps({"action": "answer"}),
+            json.dumps({"state": "확인됨", "answer": "두 건이 걸려 있습니다.",
+                        "claims": [
+                            {"text": "연봉 검토", "mid": self.hid_mid,
+                             "quote": "연봉 조정안을 검토 부탁드립니다"},
+                            {"text": "양자화 확정", "mid": self.vis_mid,
+                             "quote": "per-channel 로 확정합니다"}]}),
+        ])
+
+        def one(cmd, prompt, **kw):
+            if "보수적인 근거 검증기" in prompt:
+                return json.dumps({"supported": ["c0", "c1"],
+                                   "answer_supported": True})
+            return next(first)
+
+        with mock.patch.object(review, "ai_run", side_effect=one):
+            a = self.ask.ask(self.store, self.cfg, "연봉 양자화 상태?",
+                             today="2026-07-14")
+        self.assertEqual(len(a["claims"]), 2)
+
+        prompts = []
+
+        def two(cmd, prompt, **kw):
+            prompts.append(prompt)
+            if "다음 한 걸음만 정하라" in prompt:
+                return json.dumps({"action": "answer"})
+            return json.dumps({"state": "근거 부족", "answer": "더 없습니다.",
+                               "claims": []})
+
+        # 대조 — 숨기지 않았으면 이어 묻기는 두 인용을 다 싣는다
+        with mock.patch.object(review, "ai_run", side_effect=two):
+            self.ask.ask(self.store, self.cfg, "그럼 다음은?", parent_id=a["id"],
+                         today="2026-07-14", use_cache=False)
+        self.assertIn("연봉 조정안을 검토 부탁드립니다", "\n".join(prompts))
+
+        self.store.hide_thread(self.hid_tid, True)           # 이제 숨긴다
+        prompts.clear()
+        with mock.patch.object(review, "ai_run", side_effect=two):
+            self.ask.ask(self.store, self.cfg, "그럼 다음은?", parent_id=a["id"],
+                         today="2026-07-14", use_cache=False)
+        joined = "\n".join(prompts)
+        self.assertNotIn("연봉 조정안", joined)               # 숨긴 인용도 본문도 없다
+        self.assertIn("per-channel 로 확정합니다", joined)    # 안 숨긴 근거는 그대로
+        self.assertIn("두 건이 걸려 있습니다", joined)        # 이전 답변 문장도 그대로
+
+    def test_knowledge_enrichment_never_gets_hidden_thread_text(self):
+        # 후보를 캔 **뒤에** 숨긴 스레드 — 저장 시점의 보강은 새 AI 호출인데,
+        # 종전에는 숨김을 안 보고 그 스레드의 원문을 다시 읽어 보냈다.
+        cid = self.store.add_knowledge_candidate(
+            "2026-07-12", "연봉 조정 절차", "수확본 내용", str(self.hid_tid), "")
+        with mock.patch.object(review, "ai_run", return_value="보강본") as run:
+            msg = web._kn_save_one(self.cfg, self.store, cid)
+        run.assert_not_called()                    # 근거가 전부 숨김 — 호출 0
+        self.assertEqual(self.store.knowledge_candidate(cid)["status"], "saved")
+        self.assertFalse(knowledge.save_candidate.last_enriched)
+        self.assertEqual(knowledge.save_candidate.last_skip, "hidden")
+        self.assertIn("숨긴 스레드라 AI 보강 없이 저장", msg)   # 실패와 다른 말로 알린다
+        self.assertNotIn("보강 실패", msg)
+        saved = next((self.cfg.vault / "knowledge").glob("*.md"))
+        self.assertIn("수확본 내용", saved.read_text(encoding="utf-8"))
+        # 일부만 숨김이어도 건너뛴다 — 초안 자체가 숨긴 스레드에서 캔 글일 수 있고,
+        # 원문 일부만 받은 모델은 그 대목을 지운다(저장은 되돌릴 수 없다)
+        cid2 = self.store.add_knowledge_candidate(
+            "2026-07-12", "양자화와 연봉", "수확본 둘",
+            f"{self.hid_tid};{self.vis_tid}", "")
+        with mock.patch.object(review, "ai_run", return_value="보강본 둘") as run:
+            path2 = knowledge.save_candidate(self.cfg, self.store, cid2)
+        run.assert_not_called()
+        self.assertIn("수확본 둘", path2.read_text(encoding="utf-8"))
+        self.assertEqual(knowledge.save_candidate.last_skip, "hidden")
+        # 숨긴 근거가 없으면 종전대로 원문을 싣고 보강한다
+        cid3 = self.store.add_knowledge_candidate(
+            "2026-07-12", "양자화 확정", "수확본 셋", str(self.vis_tid), "")
+        with mock.patch.object(review, "ai_run", return_value="보강본 셋") as run:
+            path3 = knowledge.save_candidate(self.cfg, self.store, cid3)
+        self.assertIn("per-channel 로 확정합니다", run.call_args[0][1])
+        self.assertIn("보강본 셋", path3.read_text(encoding="utf-8"))
+        self.assertTrue(knowledge.save_candidate.last_enriched)
+        self.assertEqual(knowledge.save_candidate.last_skip, "")
+
+    def test_enrichment_failure_message_promises_no_retry(self):
+        # "다시 저장하면 재시도"라고 안내했지만 그 길은 없었다 — 저장하면 후보가
+        # saved 가 되고 save_candidate 는 pending 만 받는다.
+        cid = self.store.add_knowledge_candidate(
+            "2026-07-12", "양자화 확정 경위", "수확본", str(self.vis_tid), "")
+        with mock.patch.object(review, "ai_run", side_effect=review.AIError("x")):
+            msg = web._kn_save_one(self.cfg, self.store, cid)
+        self.assertIn("AI 보강 실패", msg)
+        self.assertNotIn("재시도", msg)
+        self.assertIn("암묵지 후보 없음 또는 처리됨",
+                      web._kn_save_one(self.cfg, self.store, cid))   # 두 번째는 안 된다
+
+    def test_exec_summary_activity_skips_hidden_threads(self):
+        # 숨긴 스레드에 **내가 보낸** 메일 — 숨김은 내 답장으로는 안 풀리므로
+        # 그 제목이 하루 요약의 '내 활동'에 실려 AI 로 나갔다.
+        self.store.ingest([
+            _rec("h2", ME, [self.KIM], "RE: 연봉 협상", "2026-07-12T10:00:00",
+                 body="검토했습니다.", reply_to="h1"),
+            _rec("v2", ME, [self.KIM], "RE: 양자화 결정", "2026-07-12T11:00:00",
+                 body="확인했습니다.", reply_to="v1"),
+        ])
+        deny = self.store.hidden_thread_ids()
+        self.assertIn(self.hid_tid, deny)           # 내 답장은 숨김을 안 푼다
+        det = {"date": "2026-07-12", "received_count": 0,
+               "sent": list(self.store.sent_on_date("2026-07-12")),
+               "closed_by_me": [
+                   {"thread_id": self.hid_tid, "subject": "연봉 협상"},
+                   {"thread_id": self.vis_tid, "subject": "양자화 결정"}]}
+        self.assertEqual(len(det["sent"]), 2)
+        shown = review._exec_facts(det)["activity"]            # 거름망 없이는 실린다
+        self.assertIn("RE: 연봉 협상", shown)
+        quiet = review._exec_facts(det, deny)["activity"]
+        self.assertNotIn("연봉", quiet)
+        self.assertIn("RE: 양자화 결정", quiet)
+        self.assertIn(f"[#{self.vis_tid}] 양자화 결정", quiet)
+        self.assertIn("보낸 메일 2건", quiet)       # 건수는 그대로(화면과 같은 수)
+        # 실제 호출 경로가 그 거름망을 쓴다
+        det["headline"] = {"thread_id": self.vis_tid, "subject": "양자화 결정",
+                           "state": "내 차례", "state_note": "", "people": {"김": 1}}
+        prompts = []
+
+        def fake(cmd, prompt, **kw):
+            prompts.append(prompt)
+            return f"양자화 결정을 확인했습니다 (#{self.vis_tid})."
+
+        with mock.patch.object(review, "ai_run", side_effect=fake):
+            review.ai_exec_summary(self.store, self.cfg, det)
+        self.assertTrue(prompts)
+        self.assertNotIn("연봉", "\n".join(prompts))
+        self.assertIn("RE: 양자화 결정", prompts[0])
+
     def test_analyze_mail_allows_target_hidden_thread(self):
         # 사용자가 숨긴 스레드의 메일에서 [분석]을 눌렀다 — 명시 의도가 우선이라
         # 그 스레드는 조사되고, 인용 검증까지 통과해야 한다.
@@ -14499,6 +14639,86 @@ class TestOpencodeWindowsNative(unittest.TestCase):
         self.assertNotIn("chcp", body)
 
 
+class TestLatestToken(unittest.TestCase):
+    """`/latest` — 화면이 60초마다 묻는 '그새 바뀌었나' 토큰."""
+
+    def _get(self, cfg, path):
+        """소켓 없이 GET 한 건을 처리기에 통과시킨다 — (상태 줄, 본문)."""
+        old = web._Handler.cfg
+        self.addCleanup(setattr, web._Handler, "cfg", old)
+        web._Handler.cfg = cfg
+        raw = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n").encode()
+        h = web._Handler.__new__(web._Handler)
+        h.rfile, h.wfile = io.BytesIO(raw), io.BytesIO()
+        h.client_address, h.server, h.request = ("127.0.0.1", 1), None, None
+        h.log_message = lambda *a, **k: None
+        h.handle_one_request()
+        top, _, text = h.wfile.getvalue().partition(b"\r\n\r\n")
+        return top.split(b"\r\n")[0].decode().split(" ", 1)[1], text.decode()
+
+    def test_token_moves_when_an_older_mail_is_backfilled(self):
+        # 번호(rowid)는 발신 시각에서 나온다 — 뒤늦게 보충된 옛 메일은 최댓값
+        # 아래에 꽂혀 MAX(rowid) 가 그대로였고, 화면이 새로 그려지지 않았다.
+        # 도착 순번(ingest_seq)으로 본다(불변식 8).
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Config(home=Path(d), my_addresses=[ME],
+                         internal_domains=["corp.example"])
+            st = Store(cfg.db_path, [ME], noise=cfg)
+            st.ingest([_rec("n1", "kim@corp.example", [ME], "새 메일",
+                            "2026-07-10T09:00:00")])
+            code, first = self._get(cfg, "/latest")
+            self.assertTrue(code.startswith("200"))
+            top = st.db.execute("SELECT MAX(rowid) FROM messages").fetchone()[0]
+            st.ingest([_rec("o1", "kim@corp.example", [ME], "보충된 옛 메일",
+                            "2026-07-03T09:00:00")])
+            self.assertEqual(                       # 전제 — 번호의 최댓값은 안 움직였다
+                st.db.execute("SELECT MAX(rowid) FROM messages").fetchone()[0], top)
+            _, second = self._get(cfg, "/latest")
+            st.close()
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.split(":")[0], "1")   # 도착 순번
+        self.assertEqual(second.split(":")[0], "2")
+
+
+class TestDoctorUnknownBackend(unittest.TestCase):
+    """역할이 가리키는 백엔드가 정의돼 있지 않을 때 — 점검이 죽지 않고 이름을 말한다."""
+
+    def test_undefined_backend_is_reported_not_fatal(self):
+        # Config.ai_cmd 는 모르는 이름에 SystemExit 을 던진다. Exception 의 하위가
+        # 아니라 종전 `except Exception` 을 지나쳐, 무엇이 틀렸는지 보이기 전에
+        # doctor 가 끝났다.
+        from mailkb import doctor
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Config(home=Path(d), my_addresses=[ME],
+                         raw={"ai": {"weekly": "nonesuch"}})   # 주간 보고만 오타
+            self.assertEqual(cfg.backend_for("weekly"), "nonesuch")
+            with self.assertRaises(SystemExit):
+                cfg.ai_cmd("nonesuch")              # 전제 — 실제로 SystemExit 이다
+            checks = doctor._check_ai(cfg, lambda x: None)
+        warn = [c for c in checks if "nonesuch" in c.name]
+        self.assertTrue(warn)
+        self.assertEqual(warn[0].status, doctor.WARN)
+        # PATH 문제가 아니라 설정의 이름 문제다 — 처방이 그것을 가리켜야 한다
+        self.assertIn("이 이름의 백엔드가 없습니다", warn[0].detail)
+        self.assertIn("[ai.backends.nonesuch]", warn[0].remedy)
+        self.assertNotIn("PATH", warn[0].detail + warn[0].remedy)
+        # 나머지 백엔드 점검과 마지막 안내는 그대로 나온다
+        self.assertTrue(any(c.name == "응답 시험" for c in checks))
+        self.assertTrue(any("sonnet" in c.name for c in checks))
+
+    def test_tip_never_recommends_the_undefined_name(self):
+        # PATH 에 아무 백엔드도 없을 때 안내는 이름 하나를 골라 시험해 보라고 한다 —
+        # 정의 안 된 이름(가나다순으로 맨 앞)을 고르면 같은 오류를 한 번 더 준다.
+        from mailkb import doctor
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Config(home=Path(d), my_addresses=[ME],
+                         raw={"ai": {"weekly": "aaa-nonesuch"}})
+            checks = doctor._check_ai(cfg, lambda x: None)
+        tip = next(c for c in checks if c.name == "응답 시험").extra[0]
+        self.assertIn("diagnose --backend", tip)
+        self.assertNotIn("aaa-nonesuch", tip)
+
+
 class TestDoctorLinux(unittest.TestCase):
     """doctor — 설정도 DB 도 Outlook 도 없는 환경에서 죽지 않고 처방을 준다.
 
@@ -18730,6 +18950,156 @@ class TestAsk(unittest.TestCase):
         self.assertIn("드라이버 검토 요청", prompts[0])   # 1라운드부터 후보가 보인다
         self.assertTrue(any("인물 브리핑" in p for p in prompts))  # 답변 형식 지시 주입
 
+    def _brief_steps(self, steps, seen):
+        it = iter(steps)
+
+        def fake(cmd, prompt, **kw):
+            if "다음 한 걸음만 정하라" in prompt:
+                seen.append(prompt)
+                return json.dumps(next(it, {"action": "answer"}))
+            if "보수적인 근거 검증기" in prompt:
+                return json.dumps({"supported": [], "answer_supported": False})
+            return json.dumps({"state": "근거 부족", "answer": "정리입니다.",
+                               "claims": []})
+        return fake
+
+    def test_brief_search_stays_with_the_person(self):
+        # 인물 브리핑의 잠금도 모델의 검색에 걸린다 — 같은 낱말이 든 남의 메일이
+        # 목록에 올라 '이 사람과 걸려 있는 것'의 근거가 되면 안 된다.
+        self.store.ingest([
+            _rec("s1", self.KIM, [ME], "드라이버 검토 요청", "2026-07-12T09:00:00",
+                 body="드라이버 스펙 검토 의견 부탁드립니다."),
+            _rec("s2", "other@corp.example", [ME], "드라이버 배포 공지",
+                 "2026-07-12T10:00:00", body="드라이버 배포는 금요일입니다."),
+        ])
+        other = self.store.db.execute(
+            "SELECT id FROM messages WHERE message_id='<s2@t>'").fetchone()[0]
+        seen = []
+        script = self._brief_steps([{"action": "search", "queries": ["드라이버"]},
+                                    {"action": "read", "ids": [other]}], seen)
+        with mock.patch.object(review, "ai_run", side_effect=script):
+            res = self.ask.brief(self.store, self.cfg, self.KIM, name="김",
+                                 today="2026-07-14")
+        self.assertEqual(res["scope"]["queries"], ["드라이버"])
+        self.assertIn("드라이버 검토 요청", seen[1])           # 그 사람 것은 남고
+        self.assertNotIn("드라이버 배포 공지", seen[1])        # 남의 것은 안 오른다
+        self.assertNotIn(other, res["scope"]["read_ids"])
+        self.assertIn("범위가 잠겨 있다", seen[0])
+
+    def test_brief_scope_reaches_past_the_seed(self):
+        # 범위는 seed(최신 SEED_MAX 통)보다 넓다 — 교신이 많은 사람의 옛 메일을
+        # 검색으로 꺼낼 수 있어야 한다(잠그기 전에도 됐다).
+        old = self.mid["일정 안내"]                 # 07-03, 가장 오래된 것
+        scope = self.ask.person_scope_ids(self.store, self.cfg, self.KIM,
+                                          today="2026-07-14")
+        self.assertEqual(set(scope), set(self.mid.values()))
+        seen = []
+        script = self._brief_steps([{"action": "search", "queries": ["테이프아웃"]},
+                                    {"action": "read", "ids": [old]}], seen)
+        with mock.patch.object(self.ask, "SEED_MAX", 1), \
+             mock.patch.object(review, "ai_run", side_effect=script):
+            self.assertEqual(len(self.ask.person_message_ids(
+                self.store, self.cfg, self.KIM, today="2026-07-14")), 1)
+            res = self.ask.brief(self.store, self.cfg, self.KIM,
+                                 today="2026-07-14")
+        self.assertNotIn(f"#{old} ", seen[0])                # seed 밖이었다
+        self.assertIn(f"#{old} ", seen[1])                   # 범위 안이라 검색이 꺼낸다
+        self.assertIn(old, res["scope"]["read_ids"])
+
+    def test_brief_can_read_a_third_partys_reply_in_the_same_thread(self):
+        # 그 사람이 요청하고 **남이** 같은 스레드에서 닫았다. 그 회신을 못 읽으면
+        # 이미 닫힌 요청이 '지금 걸려 있는 것'에 오른다 — 범위는 '그 사람의 메일'이
+        # 아니라 '그 사람이 낀 스레드'다. 그 사람이 안 낀 스레드는 여전히 밖이다.
+        LEE = "lee@corp.example"
+        self.store.ingest([
+            _rec("r1", self.KIM, [ME], "권한 신청 요청", "2026-07-12T09:00:00",
+                 body="서버 권한 신청 부탁드립니다."),
+            _rec("r2", LEE, [ME], "RE: 권한 신청 요청", "2026-07-12T10:00:00",
+                 body="제가 처리했습니다. 이 건은 종결합니다.", reply_to="r1"),
+            _rec("r3", LEE, [ME], "권한 정책 공지", "2026-07-12T11:00:00",
+                 body="권한 정책이 바뀝니다."),
+        ])
+        ids = {r["message_id"]: (r["id"], r["thread_id"]) for r in self.store.db.execute(
+            "SELECT id, thread_id, message_id FROM messages")}
+        reply, tid = ids["<r2@t>"]
+        notice = ids["<r3@t>"][0]
+        scope = set(self.ask.person_scope_ids(self.store, self.cfg, self.KIM,
+                                              today="2026-07-14"))
+        self.assertIn(reply, scope)                 # 같은 스레드의 남의 회신
+        self.assertNotIn(notice, scope)             # 그 사람이 안 낀 스레드
+        self.assertNotIn(reply, self.ask.person_message_ids(
+            self.store, self.cfg, self.KIM, today="2026-07-14"))   # seed 는 그대로
+        seen = []
+        script = self._brief_steps(
+            [{"action": "search", "queries": [f"thread:{tid}", "권한"]},
+             {"action": "read", "ids": [reply, notice]}], seen)
+        with mock.patch.object(review, "ai_run", side_effect=script):
+            res = self.ask.brief(self.store, self.cfg, self.KIM,
+                                 today="2026-07-14")
+        self.assertIn(f"#{reply} ", seen[1])
+        self.assertNotIn("권한 정책 공지", seen[1])
+        self.assertIn(reply, res["scope"]["read_ids"])
+        self.assertNotIn(notice, res["scope"]["read_ids"])
+        self.assertIn("이 사람과 주고받은 메일이 든 스레드들", seen[0])   # 범위를 말해 준다
+        self.assertIn("`thread:번호 키워드`", seen[0])                  # 좁히는 법도
+
+    def test_person_match_is_the_whole_address_not_a_substring(self):
+        # kim@… 의 브리핑에 skim@… 과의 메일이 섞이면 안 된다. 종전의 부분일치
+        # (`LIKE '%주소%'`)는 내가 skim 에게 보낸 메일을 kim 것으로 셌고, 범위가
+        # '그 사람이 낀 스레드 전체'가 된 뒤로는 그 한 통이 skim 의 스레드를 통째로
+        # 끌고 들어온다(독립 검토 실측 — skim 본인의 메일까지 정독됐다).
+        SKIM = "skim@corp.example"
+        self.store.ingest([
+            _rec("w1", SKIM, [ME], "평가 등급 문의", "2026-07-12T09:00:00",
+                 body="등급은 B 로 확정했습니다."),
+            _rec("w2", ME, [SKIM], "RE: 평가 등급 문의", "2026-07-12T10:00:00",
+                 body="확인했습니다.", reply_to="w1"),
+            _rec("w3", ME, ["lee@corp.example", self.KIM], "회의 자료",
+                 "2026-07-12T11:00:00", body="자료 보냅니다."),
+        ])
+        ids = {r["message_id"]: r["id"] for r in self.store.db.execute(
+            "SELECT id, message_id FROM messages")}
+        seed = self.ask.person_message_ids(self.store, self.cfg, self.KIM,
+                                           today="2026-07-14")
+        scope = self.ask.person_scope_ids(self.store, self.cfg, self.KIM,
+                                          today="2026-07-14")
+        for got in (seed, scope):
+            self.assertNotIn(ids["<w1@t>"], got)
+            self.assertNotIn(ids["<w2@t>"], got)
+            self.assertIn(ids["<w3@t>"], got)       # 여럿 중 한 명이어도 통째 매치는 된다
+        # skim 쪽에서 보면 제 것만 잡힌다
+        self.assertEqual(
+            set(self.ask.person_scope_ids(self.store, self.cfg, SKIM,
+                                          today="2026-07-14")),
+            {ids["<w1@t>"], ids["<w2@t>"]})
+
+    def test_locked_search_looks_past_the_mailbox_top(self):
+        # 범위는 엔진이 돌려준 **뒤에** 거른다 — 24건만 받으면 메일함 전체의 상위
+        # 24건이 남의 메일로 차서 범위 안의 것이 한 통도 안 남는다(독립 검토 실측).
+        self.store.ingest(
+            [_rec("in1", self.KIM, [ME], "RE: 분기 계획", "2026-07-12T09:00:00",
+                  body="끝에 덧붙입니다. 예산 삭감 건은 다음 주에 다시 봅니다.")]
+            + [_rec(f"out{i}", "other@corp.example", [ME], f"예산 삭감 안내 {i}",
+                    f"2026-07-13T{9 + i // 6:02d}:{i % 6}0:00", body="예산 삭감 안내입니다.")
+               for i in range(30)])
+        target = self.store.db.execute(
+            "SELECT id FROM messages WHERE message_id='<in1@t>'").fetchone()[0]
+        open_hits: dict = {}
+        self.ask._search(self.store, self.cfg, "예산 삭감", open_hits)
+        self.assertEqual(len(open_hits), self.ask.HITS_PER_QUERY)
+        self.assertNotIn(target, open_hits)         # 전제 — 상위 24건에는 없다
+        hits: dict = {}
+        n = self.ask._search(self.store, self.cfg, "예산 삭감", hits,
+                             allowed_ids={target})
+        self.assertEqual((n, set(hits)), (1, {target}))
+        # 범위가 넓어도 한 질의가 목록에 올리는 것은 HITS_PER_QUERY 까지
+        everything = {r[0] for r in self.store.db.execute("SELECT id FROM messages")}
+        wide: dict = {}
+        self.assertEqual(self.ask._search(self.store, self.cfg, "예산 삭감", wide,
+                                          allowed_ids=everything),
+                         self.ask.HITS_PER_QUERY)
+        self.assertEqual(list(wide), list(open_hits))   # 순서도 잠기지 않은 검색과 같다
+
     def test_brief_without_history_raises(self):
         with self.assertRaises(review.AIError):
             self.ask.brief(self.store, self.cfg, "nobody@corp.example",
@@ -18969,6 +19339,78 @@ class TestThreadMap(unittest.TestCase):
                                       today="2026-07-14")
         self.assertEqual(res["state"], "확인됨")
         self.assertEqual(res["claims"][0]["mid"], hmid)
+
+    def _steps(self, steps, seen):
+        """조사 콜마다 차례로 답하는 각본 — 조사 프롬프트는 seen 에 쌓는다."""
+        it = iter(steps)
+
+        def fake(cmd, prompt, **kw):
+            if "다음 한 걸음만 정하라" in prompt:
+                seen.append(prompt)
+                return json.dumps(next(it, {"action": "answer"}))
+            if "보수적인 근거 검증기" in prompt:
+                return json.dumps({"supported": [], "answer_supported": False})
+            return json.dumps({"state": "근거 부족", "answer": "정리입니다.",
+                               "claims": [], "conflicts": [], "leads": []})
+        return fake
+
+    def test_map_thread_search_cannot_leave_the_thread(self):
+        # 잠금은 **모델이 고른 검색에도** 걸린다. 종전에는 마지막 반전 검색에만
+        # 걸려, 조사 중의 질의가 다른 스레드를 목록에 올리고 정독까지 시켰다 —
+        # 인용 대조는 '읽은 본문에 있는가'만 보므로 그 문장이 근거로 통과했다.
+        tid = self._tid("a1")
+        other = self._mid("b1")              # '짧은 공지' — 다른 스레드
+        seen = []
+        script = self._steps([{"action": "search", "queries": ["점검"]},
+                              {"action": "read", "ids": [other]}], seen)
+        with mock.patch.object(review, "ai_run", side_effect=script):
+            res = self.ask.map_thread(self.store, self.cfg, tid,
+                                      today="2026-07-14")
+        self.assertIn("점검", res["scope"]["queries"])       # 검색은 실행됐다
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn("짧은 공지", seen[1])               # 목록에 오르지 않았다
+        self.assertNotIn(other, res["scope"]["read_ids"])    # 읽히지도 않았다
+        self.assertIn("범위가 잠겨 있다", seen[0])            # 모델에게도 알린다
+        self.assertIn(f"스레드 {tid} 의 메일", seen[0])       # 무엇이 범위인지도
+        # 대조: 같은 질의가 잠기지 않은 조사에서는 그 메일을 찾는다(질의 탓이 아니다)
+        hits: dict = {}
+        self.ask._search(self.store, self.cfg, "점검", hits)
+        self.assertIn(other, hits)
+
+    def test_map_thread_search_reaches_the_cut_middle(self):
+        # 범위는 seed 가 아니라 **스레드 전체**다 — SEED_MAX 로 잘려 나간 가운데
+        # 메일은 잠긴 범위 안의 검색으로 다시 꺼낼 수 있어야 한다(map_thread 주석).
+        tid = self._tid("a1")
+        cut = self._mid("a6")                # 앞 5통·끝 1통 밖 = 잘린 가운데
+        seen = []
+        script = self._steps([{"action": "search", "queries": [f"thread:{tid}"]},
+                              {"action": "read", "ids": [cut]}], seen)
+        with mock.patch.object(self.ask, "SEED_MAX", 6), \
+             mock.patch.object(review, "ai_run", side_effect=script):
+            res = self.ask.map_thread(self.store, self.cfg, tid,
+                                      use_cache=False, today="2026-07-14")
+        self.assertNotIn(f"#{cut} ", seen[0])                # seed 에는 없었다
+        self.assertIn(f"#{cut} ", seen[1])                   # 검색이 꺼냈다
+        self.assertIn(cut, res["scope"]["read_ids"])         # 그리고 읽었다
+
+    def test_open_scope_keeps_searching_the_whole_mailbox(self):
+        # 기존 경로 불변 — 메일 분석(lock_scope=False)과 일반 질문은 범위가 열려
+        # 있어 다른 스레드로 넓힌다. 잠금 안내도 붙지 않는다.
+        other = self._mid("b1")
+        for run in (
+            lambda: self.ask.analyze_mail(self.store, self.cfg, self._mid("a1"),
+                                          today="2026-07-14"),
+            lambda: self.ask.ask(self.store, self.cfg, "출장 보고 개편 상태는?",
+                                 today="2026-07-14"),
+        ):
+            seen = []
+            script = self._steps([{"action": "search", "queries": ["점검"]},
+                                  {"action": "read", "ids": [other]}], seen)
+            with mock.patch.object(review, "ai_run", side_effect=script):
+                res = run()
+            self.assertIn("짧은 공지", seen[1])
+            self.assertIn(other, res["scope"]["read_ids"])
+            self.assertNotIn("범위가 잠겨 있다", seen[0])
 
     def test_map_thread_missing_thread_raises(self):
         with self.assertRaises(review.AIError):

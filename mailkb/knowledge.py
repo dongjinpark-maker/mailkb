@@ -144,19 +144,33 @@ def save_candidate(cfg: Config, store: Store, cid: int,
     cancel(threading.Event)이 서면 `review.AICancelled` 가 그대로 올라간다 —
     중지는 실패가 아니라 "지금은 저장하지 않겠다"이므로 수확본으로 저장하지
     않고, 파일도 안 만들고, 후보는 pending 으로 남는다(2026-10-25).
+
+    **근거 스레드 중 숨긴 것이 있으면 보강하지 않는다**(불변식 3, 2026-12-12).
+    후보를 캔 뒤에 숨긴 스레드라도 저장 시점의 보강은 새 AI 호출이다 — 종전에는
+    숨김을 안 보고 그 원문을 다시 읽어 보냈다. 숨긴 것만 빼고 보내는 방법은 쓰지
+    않는다: 초안(제목·본문) 자체가 숨긴 스레드에서 캔 글일 수 있고, 원문 일부만
+    받은 모델은 "원문에 없는 사실을 만들지 마라" 때문에 그 대목을 지운다 — 저장은
+    되돌릴 수 없다. 건너뛰면 수확본 그대로 저장한다(`last_skip == "hidden"`).
+    파일의 참조 절·머리말은 표시 축이라 그대로 적는다.
     """
     row = store.knowledge_candidate(cid)
     if row is None or row["status"] != "pending":
         raise ValueError(f"암묵지 후보 없음 또는 처리됨: #{cid}")
     tids = [int(t) for t in (row["threads"] or "").split(";") if t.strip()]
     body = (row["body"] or "").strip()
+    deny = store.hidden_thread_ids()
     save_candidate.last_enriched = True
+    save_candidate.last_skip = ""
     try:
-        cmd = cfg.ai_cmd(backend)
-        enriched = review.ai_run(cmd, ENRICH.format(
-            title=row["title"], body=body or "(내용 없음)",
-            threads=_thread_material(store, tids)),
-            system_prompt=review.MAIL_TASK_SYSTEM, cancel=cancel)
+        if any(t in deny for t in tids):   # 숨긴 근거가 있다 — 호출하지 않는다
+            save_candidate.last_skip = "hidden"
+            enriched = ""
+        else:
+            cmd = cfg.ai_cmd(backend)
+            enriched = review.ai_run(cmd, ENRICH.format(
+                title=row["title"], body=body or "(내용 없음)",
+                threads=_thread_material(store, tids)),
+                system_prompt=review.MAIL_TASK_SYSTEM, cancel=cancel)
         enriched = enriched.strip()
         if enriched:
             body = enriched

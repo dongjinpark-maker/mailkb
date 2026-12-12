@@ -309,7 +309,7 @@ ask 와 diagnose 는 그 자체가 AI 명령이니 내가 요청할 때만 실�
 ```bash
 python -m mailkb waiting                        # 목록 — 21일 넘게 묵은 것은 따로 묶어 보여 준다
 python -m mailkb waiting --done 128 151         # 이 요청들을 처리함으로 (제목·보낸 사람·날짜를 찍는다)
-python -m mailkb waiting --undo 128             # 되돌리기 (--undo all = 전부)
+python -m mailkb waiting --undo 128             # 되돌리기 (--undo all = 다시 내릴 수 있는 것 전부)
 python -m mailkb waiting --dismissed            # 처리함으로 내린 목록
 python -m mailkb waiting --done-older 21        # 21일 넘게 묵은 것 — 대상 목록만 보여 준다
 python -m mailkb waiting --done-older 21 --yes  # 실제로 내린다
@@ -417,8 +417,11 @@ agent-guides/minerva-researcher.md 와 agent-guides/minerva-cli-reference.md 를
 
 **뒤집어 말하면 이게 유일한 삭제 수단이기도 하다.** 색인에서 특정 메일만 지우는
 기능은 아직 없다(설계 조사는 [ARCHITECTURE §12](docs/ARCHITECTURE.md)). 민감한
-내용이 들어왔다면 `data/` 를 지우고 다시 수집하거나, 애초에 그 폴더·발신자를
-수집에서 빼 둔다(설정 › 수집 폴더 · `block`).
+내용이 들어왔다면 `data/` 를 지우고 다시 수집하거나, 애초에 그 **폴더**를
+수집에서 빼 둔다(설정 › 수집 폴더). **발신자 단위로 수집을 막는 기능은 없다** —
+`block` 은 그 발신자를 미답변·추적 같은 판정에서 빼는 노이즈 표시일 뿐이고,
+메일은 그대로 저장되고 검색된다. 저장 자체를 막으려면 Outlook 규칙으로 그
+발신자의 메일을 수집하지 않는 폴더로 보낸다.
 
 ## 라이선스
 

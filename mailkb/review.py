@@ -2695,15 +2695,30 @@ def _normalize_exec(text: str) -> str:
     return "\n".join(out)
 
 
-def _exec_facts(det: dict) -> dict:
-    """EXEC_SUMMARY 입력 블록 — 파이프라인이 이미 만든 한 줄들만 (원문 없음)."""
+def _exec_facts(det: dict, deny: frozenset = frozenset()) -> dict:
+    """EXEC_SUMMARY 입력 블록 — 파이프라인이 이미 만든 한 줄들만 (원문 없음).
+
+    deny 는 숨긴 스레드 — det 의 `sent`·`closed_by_me` 는 화면(표시 축)에도 쓰는
+    결정론 목록이라 숨김을 안 거른다. 프롬프트로 가는 여기서 제목을 뺀다
+    (2026-12-12: 숨긴 스레드에 내가 보낸 메일의 제목이 하루 요약 입력에 실렸다).
+    건수는 그대로 둔다 — 수는 내용이 아니고, 화면의 수와 어긋나면 안 된다."""
     h = det.get("harvest") or {}
     changes = list(h.get("delta") or [])
 
+    def quiet(row) -> bool:
+        if not deny:
+            return False
+        try:
+            return row["thread_id"] in deny
+        except (KeyError, IndexError):     # thread_id 없는 행(옛 호출부·테스트)
+            return False
+
     activity = [f"보낸 메일 {len(det.get('sent', []))}건"]
-    for m in det.get("sent", [])[:8]:
+    for m in [m for m in det.get("sent", []) if not quiet(m)][:8]:
         activity.append(f"- {m['sent_on'][11:16]} {m['subject']}")
     for r in det.get("closed_by_me", []):
+        if quiet(r):
+            continue
         activity.append(f"- 내 회신으로 요청 종결: [#{r['thread_id']}] {r['subject']}")
 
     # 큐 스레드도 흐름에 그대로 — '지금 할 일' 블록 폐지(2026-07-30) 후
@@ -2798,7 +2813,8 @@ def ai_exec_summary(store: Store, cfg: Config, det: dict,
     tone = weekly_mod.tone_samples(store)
 
     def once(det_in: dict) -> str:
-        facts = {"headline": _headline_block(store, det_in), **_exec_facts(det_in)}
+        facts = {"headline": _headline_block(store, det_in),
+                 **_exec_facts(det_in, store.hidden_thread_ids())}
         raw = ai_run(cmd, EXEC_SUMMARY.format(tone=tone, **facts),
                      system_prompt=MAIL_TASK_SYSTEM,
                      on_event=on_event, cancel=cancel)

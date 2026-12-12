@@ -39,6 +39,12 @@ MAX_CALLS = 12            # 조사+답변+검증+조건부 재작성의 전체 �
 ASK_FEATURE_VERSION = 4   # 쟁점 분석 issues[] — 골격을 answer 밖 전용 필드로
 READ_PER_ROUND = 10       # 한 라운드에 모델이 고를 최대 통수
 HITS_PER_QUERY = 24       # 질의당 훑을 최대 건수 — 정답 후보 재현율 우선
+# 잠긴 조사의 검색이 엔진에서 받아 오는 건수. 범위는 **받아 온 뒤에** 거르므로
+# 24건만 받으면 메일함 전체의 상위 24건이 남의 메일로 차서 범위 안의 것이 한 통도
+# 안 남는다(검토 실측: 70통 스레드 + 같은 낱말의 남의 메일 30통 → 0건). 넉넉히
+# 받아 거른 뒤 HITS_PER_QUERY 로 자른다. 그래도 흔한 낱말은 모자랄 수 있어
+# 범위 안내(_SCOPE_NOTE)가 `thread:번호` 로 좁히는 법을 알려 준다.
+SCOPED_FETCH = 400
 # 예산은 **한 콜에 실리는 입력 총량**으로 잡는다. 통당 상한으로는 총량을 못 묶기
 # 때문이다 — 같은 3,000자 설정에서 3통이면 10K, 24통이면 75K 로 그냥 늘어난다
 # (2026-08-03 실측). 사용자가 아는 값은 "내 백엔드 컨텍스트 창"이지 통당 자수가
@@ -123,7 +129,7 @@ STEP = """당신은 저장된 업무 메일에서 질문의 답을 찾는 조사
 
 [질문] {question}
 [오늘] {today}
-{previous}{memory}{rules}
+{previous}{memory}{rules}{scope}
 [검색 DSL]
 {dsl}
 
@@ -154,6 +160,14 @@ STEP = """당신은 저장된 업무 메일에서 질문의 답을 찾는 조사
 [출력] JSON 객체 하나만. 코드펜스·설명 금지:
 {{"action": "search"|"read"|"answer", "queries": ["질의"], "ids": [번호], "why": "한 줄"}}
 """
+
+# 잠긴 조사(쟁점 분석·인물 브리핑)의 조사 콜에만 붙는다. 범위 밖 결과는 목록에
+# 오르지 않으니(_search 의 allowed_ids) 모델이 그 사실을 모르면 질의를 바꿔 가며
+# 라운드를 헛쓴다 — STEP 의 "틀어라"·"갱신 신호는 따로 검색하라"가 그쪽으로 민다.
+_SCOPE_NOTE = (
+    "\n[범위] 이 조사는 범위가 잠겨 있다 — {what}. 검색해도 **이 범위 안의 메일만** "
+    "목록에 오른다.\n범위 안에서 더 찾으려면 `thread:번호 키워드` 처럼 좁혀라. "
+    "결과가 없다고 질의를 바꿔 가며 반복하지 마라.\n")
 
 ANSWER = """당신은 저장된 업무 메일만 근거로 질문에 답한다. 아래 본문 밖의 지식은 쓰지 않는다.
 
@@ -346,23 +360,29 @@ def _thread_totals(store: Store, read: dict) -> dict:
 
 
 def _search(store: Store, cfg: Config, query: str, hits: dict,
-            max_tier: int = 4, deny: frozenset = frozenset()) -> int:
+            max_tier: int = 4, deny: frozenset = frozenset(),
+            allowed_ids: set[int] | None = None) -> int:
     """질의 실행 → 훑기 목록에 추가(본문 없이 메타+스니펫). 새로 추가된 건수.
 
     max_tier 는 관련도 하한 — store.search 의 tier(1 연속구 · 2 FTS-AND ·
     3 LIKE-AND · 4 FTS-OR '관련 낮음') 중 그보다 느슨한 등급을 버린다. 기본 4 는
     전량 수용이라 모델이 직접 고른 질의는 지금까지와 똑같이 동작한다.
     deny 는 숨긴 스레드 집합(ask 가 1회 계산) — 프롬프트에 실리기 전에 거른다.
+    allowed_ids 는 잠긴 범위(쟁점 분석·인물 브리핑) — 그 밖의 메일은 훑기 목록에
+    오르지 못한다. 목록에 없는 번호는 read 가 받지 않으므로 **여기가 관문**이다.
     """
     added = 0
     try:
-        rows = store.search(query, HITS_PER_QUERY)
+        rows = store.search(
+            query, HITS_PER_QUERY if allowed_ids is None else SCOPED_FETCH)
     except Exception:                      # 파서·FTS 오류는 그 질의만 건너뜀
         return 0
     for r in rows:
         if r["id"] in hits:
             continue
         if r["thread_id"] in deny:
+            continue
+        if allowed_ids is not None and r["id"] not in allowed_ids:
             continue
         if (r["tier"] if "tier" in r.keys() else 0) > max_tier:
             continue
@@ -375,6 +395,8 @@ def _search(store: Store, cfg: Config, query: str, hits: dict,
             "snippet": r["snippet"] if "snippet" in r.keys() else "",
         }
         added += 1
+        if added >= HITS_PER_QUERY:        # 넉넉히 받아 온 잠긴 검색만 여기 닿는다
+            break
     return added
 
 
@@ -835,12 +857,43 @@ def cached(store: Store, question: str, parent_id: int | None = None,
     return res
 
 
-def _prev_block(parent: dict | None) -> str:
-    """추가 질문용 — 이전 문답을 프롬프트에 실어 같은 조사를 반복하지 않게."""
+def _hidden_claim_mids(store: Store, parent: dict | None,
+                       deny: frozenset) -> frozenset:
+    """이전 답의 근거 중 **지금** 숨긴 스레드에 속한 메일 번호.
+
+    답을 만든 뒤에 숨긴 스레드라도, 이어 묻기는 새 AI 호출이다 — 그 인용을 다시
+    실으면 숨긴 원문이 프롬프트로 되돌아간다(_read 가 read_ids 승계를 막는 것과
+    같은 이유). deny 는 ask 가 계산한 것을 그대로 받는다(allow_tids 예외 포함)."""
+    if not parent or not deny:
+        return frozenset()
+    mids = []
+    for c in parent.get("claims") or []:
+        try:
+            mids.append(int(c.get("mid")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    if not mids:
+        return frozenset()
+    return frozenset(int(m["id"]) for m in store.messages_by_ids(mids)
+                     if m["thread_id"] in deny)
+
+
+def _prev_block(parent: dict | None,
+                hidden_mids: frozenset = frozenset()) -> str:
+    """추가 질문용 — 이전 문답을 프롬프트에 실어 같은 조사를 반복하지 않게.
+
+    hidden_mids 의 근거는 뺀다(_hidden_claim_mids). 이전 **답변 문장**은 그대로
+    싣는다 — 숨기기 전에 만든 산출물은 소급해 고치지 않는다는 한계 그대로이고,
+    그것까지 빼면 이어 묻기가 무엇에 이어지는지 잃는다."""
     if not parent:
         return ""
+    claims = parent.get("claims") or []
+    if hidden_mids:
+        claims = [c for c in claims
+                  if not (str(c.get("mid", "")).isdigit()
+                          and int(c["mid"]) in hidden_mids)]
     ev = "\n".join(f"  - {c['text']} 「{c['quote']}」 [#{c['mid']}]"
-                   for c in (parent.get("claims") or [])[:8])
+                   for c in claims[:8])
     return (f"\n[이전 질문] {parent.get('question', '')}\n"
             f"[이전 답변({parent.get('state', '')})] {parent.get('answer', '')}\n"
             + (f"[이전 근거]\n{ev}\n" if ev else "")
@@ -1211,7 +1264,8 @@ def ask(store: Store, cfg: Config, question: str, backend: str | None = None,
         parent_id: int | None = None, seed_ids: list | None = None,
         scope_key: str = "", guide: str = "", lock_scope: bool = True,
         seed_noise: bool = False, allow_tids: set | None = None,
-        on_event=None, cancel=None) -> dict:
+        on_event=None, cancel=None, scope_ids: list | None = None,
+        scope_what: str = "") -> dict:
     """질문 → {state, answer, claims, conflicts, leads, scope}. AIError 는 올린다.
 
     parent_id 를 주면 그 답변에 이어지는 **추가 질문**이 된다 — 이전 문답과 그때
@@ -1220,6 +1274,10 @@ def ask(store: Store, cfg: Config, question: str, backend: str | None = None,
     없어 from:/to: 조합을 모델에 맡기는 것보다 확실하다). lock_scope=False 면
     seed 는 출발점일 뿐 반전 검색이 범위 밖으로 확장할 수 있다(메일 분석 —
     그 메일에서 시작해 관련 스레드로 넓혀야 한다). guide 는 답변 형식 지시.
+    잠긴 조사는 **라운드 루프의 검색도** 범위 안에서만 목록을 채운다 — 범위는
+    scope_ids, 없으면 seed 다(seed 는 SEED_MAX 로 잘리므로 범위가 그보다 넓은
+    호출부는 scope_ids 로 전부를 준다: 긴 스레드의 가운데, 인물이 낀 스레드의 남은
+    메일). scope_what 은 그 범위를 모델에게 한마디로 알리는 말이다.
     호출부(CLI·웹)가 AIError 를 잡아 일반 검색으로 폴백한다(#10).
     on_event/cancel 은 ai_run 스트리밍 계약 그대로(진행 이벤트·취소).
     AICancelled 는 잡지 않고 올린다 — 취소는 폴백 대상이 아니다.
@@ -1262,7 +1320,6 @@ def ask(store: Store, cfg: Config, question: str, backend: str | None = None,
                 parent = json.loads(row["result_json"])
             except (ValueError, TypeError):
                 parent = None
-    prev = _prev_block(parent)
 
     key = cache_key(store, q, parent_id, scope_key)
     if use_cache:
@@ -1275,6 +1332,19 @@ def ask(store: Store, cfg: Config, question: str, backend: str | None = None,
     deny = store.hidden_thread_ids()
     if allow_tids:
         deny = deny - {int(t) for t in allow_tids}
+    # 이전 문답 — 답을 만든 뒤 숨긴 스레드의 인용은 다시 싣지 않는다.
+    prev = _prev_block(parent, _hidden_claim_mids(store, parent, deny))
+
+    # 잠긴 범위 — 라운드 루프의 검색이 이 밖의 메일을 훑기 목록에 올리지 못한다.
+    # 종전에는 잠금이 마지막 반전 검색에만 걸려 모델이 고른 질의가 메일함 전체를
+    # 훑었고, 쟁점 분석·인물 브리핑이 범위 밖 메일을 읽어 인용할 수 있었다(인용
+    # 대조는 '정독한 본문에 있는가'만 봐서 못 잡는다). 반전 검색의 범위(아래
+    # fixed_scope = seed)는 그대로 둔다.
+    loop_scope = None
+    if seed_ids and lock_scope:
+        loop_scope = {int(i) for i in seed_ids}
+        if scope_ids is not None:
+            loop_scope |= {int(i) for i in scope_ids}
 
     # 프롬프트 상단의 고정 문맥 — 지식(승인 암묵지)·내 노트 + 사용자 지침.
     # 조사·답변 콜에만 싣는다. 검증(VERIFY)·재작성(REPAIR)에는 넣지 않는다:
@@ -1318,6 +1388,8 @@ def ask(store: Store, cfg: Config, question: str, backend: str | None = None,
         step_prompt = _fit(lambda per: STEP.format(
             question=q, today=day, dsl=_DSL, previous=prev,
             memory=memory, rules=rules,
+            scope=(_SCOPE_NOTE.format(what=scope_what or "처음 목록에 오른 메일들")
+                   if loop_scope is not None else ""),
             queries="\n".join(f"- {x}" for x in queries) or "(없음)",
             hits=_fmt_hits(hits),
             read=_fmt_read(read, per, totals),
@@ -1345,7 +1417,8 @@ def ask(store: Store, cfg: Config, question: str, backend: str | None = None,
                 break                      # 새 질의가 없으면 더 볼 게 없다
             for query in fresh[:3]:
                 queries.append(query)
-                _search(store, cfg, query, hits, deny=deny)
+                _search(store, cfg, query, hits, deny=deny,
+                        allowed_ids=loop_scope)
             continue
         if action == "read":
             ids = [int(x) for x in (step.get("ids") or [])
@@ -1512,6 +1585,14 @@ _BRIEF_GUIDE = """- 이 답변은 **인물 브리핑**이다. 다음 순서로 �
   단정하지 말고 '열린 것'에 "…이 아직 유효한지 확인 필요"로 보내라."""
 
 
+# 받는 사람 칸에 이 주소가 **통째로** 들어 있는가 — 칸은 ';' 로 이은 주소 목록이다.
+# 종전의 `LIKE '%주소%'` 는 부분일치라 kim@… 의 브리핑에 내가 skim@… 에게 보낸
+# 메일이 섞였다(2026-12-12 독립 검토). 범위가 '그 사람이 낀 스레드 전체'로 넓어진
+# 뒤로는 그 한 통이 남의 스레드를 통째로 끌고 들어온다. store.person_thread_ids 와
+# 같은 식이다.
+_ADDR_IN = "(';' || lower({col}) || ';') LIKE ?"
+
+
 def person_message_ids(store: Store, cfg: Config, addr: str,
                        months: int = BRIEF_MONTHS,
                        today: str | None = None) -> list[int]:
@@ -1526,14 +1607,46 @@ def person_message_ids(store: Store, cfg: Config, addr: str,
     since = store.db.execute(
         "SELECT date(?, ?)", (end, f"-{int(max(1, months)) * 30} days")
     ).fetchone()[0]
-    like = f"%{a}%"
+    like = f"%;{a};%"                      # 주소 **통째** 매치(_ADDR_IN 주석)
     rows = store.db.execute(
         """SELECT id FROM messages
            WHERE sent_on >= ? AND sent_on < date(?, '+1 day')
              AND ((is_sent=0 AND lower(sender_addr)=?)
-                  OR (is_sent=1 AND (lower(to_addrs) LIKE ? OR lower(cc_addrs) LIKE ?)))
+                  OR (is_sent=1 AND (""" + _ADDR_IN.format(col="to_addrs") + """
+                                     OR """ + _ADDR_IN.format(col="cc_addrs") + """)))
            ORDER BY sent_on DESC, id DESC LIMIT ?""",
         (since, end, a, like, like, SEED_MAX)).fetchall()
+    return [r["id"] for r in rows]
+
+
+def person_scope_ids(store: Store, cfg: Config, addr: str,
+                     months: int = BRIEF_MONTHS,
+                     today: str | None = None) -> list[int]:
+    """인물 브리핑의 **잠금 범위** — 그 사람과 주고받은 메일이 든 스레드의 메일 전부.
+
+    seed(person_message_ids — 최신 SEED_MAX 통)보다 넓다. 둘을 가르는 이유:
+    ① 교신이 많은 사람의 그보다 오래된 메일도 범위 안이어야 검색으로 꺼낸다.
+    ② **같은 스레드의 남의 회신**이 범위 안이어야 한다 — 그 사람이 요청하고
+       제3자가 "종결합니다"라고 답한 스레드에서 그 회신을 못 읽으면, 이미 닫힌
+       요청이 '지금 걸려 있는 것'에 오른다(조사 프롬프트도 `thread:번호` 로 나머지를
+       읽으라고 시킨다). 그 사람이 끼지 않은 스레드는 여전히 범위 밖이다.
+    창(months) 조건은 '그 사람과의 교신'에만 건다 — 스레드의 나머지는 날짜를 안 본다."""
+    a = (addr or "").strip().lower()
+    if not a:
+        return []
+    end = today or date.today().isoformat()
+    since = store.db.execute(
+        "SELECT date(?, ?)", (end, f"-{int(max(1, months)) * 30} days")
+    ).fetchone()[0]
+    like = f"%;{a};%"                      # 주소 **통째** 매치(_ADDR_IN 주석)
+    rows = store.db.execute(
+        """SELECT id FROM messages WHERE thread_id IN (
+             SELECT DISTINCT thread_id FROM messages
+             WHERE sent_on >= ? AND sent_on < date(?, '+1 day')
+               AND ((is_sent=0 AND lower(sender_addr)=?)
+                    OR (is_sent=1 AND (""" + _ADDR_IN.format(col="to_addrs") + """
+                                       OR """ + _ADDR_IN.format(col="cc_addrs") + """))))""",
+        (since, end, a, like, like)).fetchall()
     return [r["id"] for r in rows]
 
 
@@ -1576,11 +1689,14 @@ def brief(store: Store, cfg: Config, addr: str, name: str = "",
     if not ids:
         raise review.AIError(f"{who}와(과) 최근 {months}개월 교신 기록이 없습니다")
     q = brief_question(who, months)
+    # 잠금 범위는 seed 보다 넓다 — 이 사람이 낀 스레드의 메일 전부(person_scope_ids).
     res = ask(store, cfg, q, backend=backend, use_cache=use_cache,
               progress=progress, today=today, seed_ids=ids,
               scope_key=(addr or "").strip().lower(),
               guide=_BRIEF_GUIDE.format(recency=_recency_line(store, ids, today)),
-              on_event=on_event, cancel=cancel)
+              on_event=on_event, cancel=cancel,
+              scope_ids=person_scope_ids(store, cfg, addr, months, today),
+              scope_what="이 사람과 주고받은 메일이 든 스레드들")
     res["person"] = {"addr": addr, "name": name, "months": months}
     return res
 
@@ -1671,6 +1787,7 @@ def map_thread(store: Store, cfg: Config, tid: int,
     # 최신 나머지(현재 상태)를 남기고 중간을 비운다. 중간은 잠긴 범위 안에서
     # 라운드 루프의 검색이 회수한다.
     ids = [int(m["id"]) for m in msgs]
+    thread_ids = list(ids)                 # 잠금 범위 — 절단 전의 스레드 전체
     if len(ids) > SEED_MAX:
         head = ids[:min(5, SEED_MAX)]
         rest = SEED_MAX - len(head)
@@ -1684,7 +1801,8 @@ def map_thread(store: Store, cfg: Config, tid: int,
               progress=progress, today=today, seed_ids=ids,
               scope_key=f"thread:{tid}", guide=_THREAD_GUIDE,
               lock_scope=True, seed_noise=True, allow_tids={tid},
-              on_event=on_event, cancel=cancel)
+              on_event=on_event, cancel=cancel, scope_ids=thread_ids,
+              scope_what=f"스레드 {tid} 의 메일")
     res["thread"] = {"tid": tid, "subject": subj, "n": len(msgs)}
     return res
 

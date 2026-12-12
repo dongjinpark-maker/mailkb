@@ -7449,9 +7449,14 @@ def _kn_save_one(cfg, store, cid: int, cancel=None) -> str:
         path = knowledge_mod.save_candidate(cfg, store, cid, cancel=cancel)
         msg = f"지식으로 저장: {path.name}"
         # 보강이 실패해도 저장은 된다 — 다만 조용히 두지 않는다. 본문이
-        # 수확본 그대로라는 사실은 사용자가 알아야 다시 눌러 볼 수 있다.
+        # 수확본 그대로라는 사실은 사용자가 알아야 한다. "다시 저장하면 재시도"
+        # 라고 적었었는데 그 길은 없다 — 저장하면 후보가 saved 가 되고
+        # save_candidate 는 pending 만 받는다(2026-12-12 문구 정정).
         if not getattr(knowledge_mod.save_candidate, "last_enriched", True):
-            msg += " · AI 보강 실패(수확본 그대로 — 다시 저장하면 재시도)"
+            if getattr(knowledge_mod.save_candidate, "last_skip", "") == "hidden":
+                msg += " · 숨긴 스레드라 AI 보강 없이 저장(수확본 그대로)"
+            else:
+                msg += " · AI 보강 실패(수확본 그대로 저장됨)"
         return msg
     except ValueError as e:            # 후보 없음·이미 처리됨(대기 중 유보 포함)
         return str(e)
@@ -10781,18 +10786,20 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/latest":             # 표시 최신화 토큰 — DB 변경(새 메일) 감지용(가벼움)
-            # MAX(rowid): messages 는 삭제 없이 append-only 라 새 메일이면 반드시 증가.
+            # 도착 순번(ingest_seq)의 최댓값 — 새 메일이 들어오면 반드시 오른다.
+            # 종전의 MAX(rowid) 는 번호가 발신 시각에서 나오게 된 뒤로 틀렸다:
+            # 뒤늦게 보충된 옛 메일은 최댓값 **아래**에 꽂혀 토큰이 그대로였고,
+            # 화면이 새로 그려지지 않았다(불변식 8 — 2026-12-12).
             # + 오늘 데일리 파일 mtime: 배경 자동 리뷰가 재생성하면 토큰이 바뀌어
             #   app.js 가 홈을 in-place 로 다시 그린다(결정론 리뷰 자동 반영).
             st = Store(self.cfg.db_path, self.cfg.my_addresses, self.cfg.my_names, noise=self.cfg)
             try:
-                row = st.db.execute(
-                    "SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()
+                seq = _max_rowid(st)
             finally:
                 st.close()
             daily = Path(self.cfg.vault) / "daily" / f"{date.today().isoformat()}.md"
             mt = int(daily.stat().st_mtime) if daily.exists() else 0
-            body = f"{row[0]}:{mt}".encode("ascii")
+            body = f"{seq}:{mt}".encode("ascii")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

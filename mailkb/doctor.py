@@ -360,15 +360,26 @@ def _check_ai(cfg, which) -> list:
     if not seen:
         return [Check("AI", "백엔드", INFO, "설정된 백엔드가 없습니다",
                       extra=("AI 없이도 수집·검색·회고·웹 UI 는 전부 동작합니다",))]
-    found = []
+    found, undefined = [], set()
     for name, roles in seen.items():
+        label = f"{name} ({'·'.join(ROLE_LABEL.get(r, r) for r in roles)})"
         try:
             cmd = cfg.ai_cmd(name)
+        # 정의되지 않은 백엔드 이름이면 ai_cmd 는 **SystemExit** 을 던진다 —
+        # Exception 의 하위가 아니라 종전 except 를 지나쳐, 나머지 점검을 하나도
+        # 못 보여 주고 프로그램이 끝났다(2026-12-12). PATH 문제가 아니라 설정의
+        # 이름 문제이므로 처방도 따로 준다.
+        except SystemExit:
+            out.append(Check(
+                "AI", label, WARN, "설정에 이 이름의 백엔드가 없습니다",
+                f"config.toml 의 [ai] 에서 이 역할이 가리키는 이름을 고치거나 "
+                f"[ai.backends.{name}] 를 정의하세요"))
+            undefined.add(name)
+            continue
         except Exception:
             cmd = None
         binary = (cmd or [None])[0]
         where = which(binary) if binary else None
-        label = f"{name} ({'·'.join(ROLE_LABEL.get(r, r) for r in roles)})"
         if where:
             found.append(name)
             out.append(Check("AI", label, OK, f"{binary} → {where}"))
@@ -385,7 +396,9 @@ def _check_ai(cfg, which) -> list:
     if found and len(found) == len(seen):
         tip = "실제 호출 확인: mailkb diagnose  (역할이 쓰는 백엔드마다 1회)"
     else:
-        tip = f"실제 호출 확인: mailkb diagnose --backend {(found or sorted(seen))[0]}"
+        # 정의되지 않은 이름은 권하지 않는다 — 시험해 보라고 하면 같은 오류가 난다.
+        known = found or [n for n in sorted(seen) if n not in undefined] or sorted(seen)
+        tip = f"실제 호출 확인: mailkb diagnose --backend {known[0]}"
     out.append(Check("AI", "응답 시험", INFO, "이 명령은 하지 않습니다",
                      extra=(tip,)))
     return out
