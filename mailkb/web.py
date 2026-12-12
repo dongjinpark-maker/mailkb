@@ -7156,18 +7156,15 @@ def render_aisearch(result: dict) -> str:
 def render_search(store, cfg, qs, today: str) -> str:
     raw, effective = _search_effective(qs, today)
     # AI 검색 모드(?ai=1) — 흐릿한 자연어를 번역·본문심사로. 명시적 클릭에서만.
-    # 캐시 히트는 즉시(무과금·무대기), 미스는 백그라운드 잡+폴링(서버 안 멈춤, 방법 7·8).
+    # 같은 날의 캐시 히트는 즉시(무과금·무대기), 미스는 백그라운드 잡+폴링(서버 안 멈춤, 방법 7·8).
     if (qs.get("ai") or [""])[0] == "1" and raw:
         fresh = (qs.get("fresh") or [""])[0] == "1"   # 캐시 우회 재실행('새로 찾기')
         if not fresh:
-            cached = store.ai_search_get(review._normalize_q(raw))
-            if cached and cached["result_json"]:
-                try:
-                    res = json.loads(cached["result_json"])
-                    res["from_cache"] = True
-                    return render_aisearch(res)
-                except ValueError:
-                    pass
+            # 그 결과를 만든 날에만 캐시를 쓴다 — 날짜가 바뀌면 아래에서 새로 찾는다
+            # (review.ai_search_cached: "최근 일주일" 이 지난주 결과로 나오던 문제).
+            res = review.ai_search_cached(store, review._normalize_q(raw), today)
+            if res is not None:
+                return render_aisearch(res)
         # 같은 질의로 방금 실패한(에러) 잡이 있으면 폴백을 그대로 보여준다 — JS-off
         # meta refresh 가 실패한 CLI 를 2초마다 재시도하는 무한 루프를 막는다.
         # ('다르게 다시 찾기'(fresh=1)로는 언제든 재시도 가능.)

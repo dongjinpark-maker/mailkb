@@ -16510,6 +16510,51 @@ class TestAISearchPipeline(unittest.TestCase):
         self.assertTrue(res2["from_cache"])
         run2.assert_not_called()
 
+    def test_cache_is_served_only_on_the_day_it_was_made(self):
+        # 열쇠가 질의 문장뿐이라 지난주의 "최근 일주일" 이 이번 주에도 지난주 결과로
+        # 나왔다. 결과는 번역에 쓴 날짜(today) 하루만 맞다 — 날이 바뀌면 다시 찾는다.
+        rid = self.rid
+        def side():
+            return [
+                '{"dsl": "리포트", "fallback_dsl": "", "expansions": [], "note": ""}',
+                f'{{"ranked": [{{"id": {rid}, "reason": "r", "match": true}}]}}',
+            ]
+        q = "최근 일주일 리포트"
+        with mock.patch.object(review, "ai_run", side_effect=side()) as run:
+            first = review.ai_search(self.store, self.cfg, q, "2026-07-13")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(first["as_of"], "2026-07-13")
+        # 다음 날 같은 문장 → 캐시를 쓰지 않고 AI 를 다시 부른다
+        with mock.patch.object(review, "ai_run", side_effect=side()) as run:
+            nxt = review.ai_search(self.store, self.cfg, q, "2026-07-14")
+        self.assertFalse(nxt["from_cache"])
+        self.assertEqual(run.call_count, 2)
+        # 그 결과가 캐시를 덮었으므로 같은 날 다시 물으면 즉시다
+        with mock.patch.object(review, "ai_run",
+                               side_effect=AssertionError("AI 재호출 금지")):
+            again = review.ai_search(self.store, self.cfg, q, "2026-07-14")
+        self.assertTrue(again["from_cache"])
+        # …그리고 전날로 되돌아가 물어도 묵은 것이 아니라 '다른 날' 이다
+        self.assertIsNone(review.ai_search_cached(
+            self.store, review._normalize_q(q), "2026-07-13"))
+
+    def test_cache_row_without_as_of_falls_back_to_its_saved_date(self):
+        # 이 규칙 이전에 저장된 행에는 as_of 가 없다 — 저장 시각의 날짜로 본다.
+        # 오늘 저장한 행은 오늘만, 그 밖의 날에는 쓰지 않는다. 읽기는 행을 지우지 않는다.
+        import json as _json
+        from datetime import date as _date
+        self.store.ai_search_put("옛 질의", "옛 질의", "리포트",
+                                 _json.dumps({"query": "옛 질의", "items": []}), "sonnet")
+        today = _date.today().isoformat()
+        hit = review.ai_search_cached(self.store, "옛 질의", today)
+        self.assertTrue(hit and hit["from_cache"])
+        self.assertIsNone(review.ai_search_cached(self.store, "옛 질의", "2026-07-13"))
+        self.assertIsNotNone(self.store.ai_search_get("옛 질의"))   # 지우지 않았다
+        # 깨진 JSON·빈 결과는 '없음' 이다(예외로 화면을 깨지 않는다)
+        self.store.ai_search_put("깨진", "깨진", "", "{not json", "sonnet")
+        self.assertIsNone(review.ai_search_cached(self.store, "깨진", today))
+        self.assertIsNone(review.ai_search_cached(self.store, "없는 질의", today))
+
     def test_self_correct_retries_when_nothing_relevant(self):
         rid = self.rid
         # 1차 DSL '회의'는 후보(r2)를 잡지만 본문심사가 '부합 0' 판정 → 자기교정 재검색
@@ -16628,7 +16673,8 @@ class TestAISearchWeb(unittest.TestCase):
         import json as _json
         norm = review._normalize_q("지난달 강미래 리포트")
         self.store.ai_search_put(norm, "지난달 강미래 리포트", "리포트",
-                                 _json.dumps(self._RESULT), "sonnet")
+                                 _json.dumps(dict(self._RESULT, as_of="2026-07-13")),
+                                 "sonnet")
         with mock.patch.object(web, "_start_aisearch",
                                side_effect=AssertionError("잡 시작 금지")):
             html = web.render_search(self.store, self.cfg,
@@ -16636,6 +16682,25 @@ class TestAISearchWeb(unittest.TestCase):
                                      "2026-07-13")
         self.assertIn("class='aicards'", html)                  # AI 결과 화면
         self.assertIn("제목·발신 일치", html)
+
+    def test_render_search_ai_cache_from_another_day_starts_job(self):
+        # 어제 만든 결과는 오늘 쓰지 않는다 — "지난달" 은 어제와 오늘이 다를 수 있다.
+        # 캐시를 그대로 보여 주지 않고 잡을 새로 시작한다(읽기는 캐시 허용 그대로).
+        import json as _json
+        norm = review._normalize_q("지난달 강미래 리포트")
+        self.store.ai_search_put(norm, "지난달 강미래 리포트", "리포트",
+                                 _json.dumps(dict(self._RESULT, as_of="2026-07-12")),
+                                 "sonnet")
+        def fake_start(*a, **k):
+            web._aisearch_job.update(running=True, stage="translate",
+                                     query="지난달 강미래 리포트")
+        with mock.patch.object(web, "_start_aisearch", side_effect=fake_start) as m:
+            html = web.render_search(self.store, self.cfg,
+                                     {"q": ["지난달 강미래 리포트"], "ai": ["1"]},
+                                     "2026-07-13")
+        m.assert_called_once()
+        self.assertIn("data-aisearch-running", html)            # 대기 화면
+        self.assertNotIn("제목·발신 일치", html)                  # 묵은 결과는 안 보인다
 
     def test_render_search_ai_miss_starts_job(self):
         # 캐시 미스 → 백그라운드 잡 시작 + 대기 화면(서버 안 멈춤)

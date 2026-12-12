@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS people_word_profiles (
 
 -- AI 검색 결과 캐시 (Phase 2) — 질의별 지속 저장. 뒤로가기·반복 질의 재과금 방지 +
 -- '최근 AI 검색' 목록. q = 정규화된 자연어 질의(소문자·공백 정리).
+-- 쓰는 것은 결과를 만든 날 하루뿐이다(review.ai_search_cached — result_json 의 as_of).
 CREATE TABLE IF NOT EXISTS ai_search (
     q           TEXT PRIMARY KEY,     -- 정규화 질의(캐시 키)
     raw_q       TEXT DEFAULT '',      -- 원문 질의(표시용)

@@ -3625,6 +3625,34 @@ def _judge_bodies(store: Store, cfg: Config, query: str, rows: list,
     return ordered, len(pool)
 
 
+def ai_search_cached(store: Store, norm: str, today: str) -> dict | None:
+    """캐시된 AI 검색 결과 — **그 결과를 만든 날에만** 돌려준다(2026-12-12).
+
+    열쇠가 질의 문장뿐이라, 지난주에 물은 "최근 일주일 승인 메일"이 이번 주에도
+    지난주 결과로 나왔다. 번역이 `today` 를 받아 상대 날짜를 절대 날짜로 바꾸므로
+    결과가 맞는 범위는 **그 `today` 하루**다 — 벽시계가 아니라 번역에 쓴 날짜
+    (`as_of`)를 결과에 적어 두고 그것과 견준다(자정을 넘겨 끝난 검색도 맞는다).
+    `as_of` 가 없는 옛 행은 저장 시각의 날짜로 본다.
+
+    얻는 것: 날짜가 바뀌면 저절로 새로 찾는다. 잃는 것: 다음 날 같은 문장을 다시
+    물으면 AI 를 다시 부른다(보통 2회). 같은 날 안의 뒤로가기·반복은 종전대로
+    즉시다. 같은 날 뒤늦게 온 메일은 여전히 '새로 찾기'로만 반영된다.
+    읽기만 한다 — 묵은 행은 지우지 않고, 다음 검색이 덮어쓴다(불변식 9)."""
+    row = store.ai_search_get(norm)
+    if not row or not row["result_json"]:
+        return None
+    try:
+        res = json.loads(row["result_json"])
+    except ValueError:
+        return None
+    if not isinstance(res, dict):
+        return None
+    if (res.get("as_of") or (row["created"] or "")[:10]) != today:
+        return None
+    res["from_cache"] = True
+    return res
+
+
 def ai_search(store: Store, cfg: Config, query: str, today: str,
               backend: str | None = None, top: int = 8,
               use_cache: bool = True, progress=None, cancel=None) -> dict:
@@ -3649,15 +3677,10 @@ def ai_search(store: Store, cfg: Config, query: str, today: str,
 
     norm = _normalize_q(query)
     if use_cache:
-        cached = store.ai_search_get(norm)
-        if cached and cached["result_json"]:
-            try:
-                res = json.loads(cached["result_json"])
-                res["from_cache"] = True
-                _emit("done", res)
-                return res
-            except ValueError:
-                pass
+        res = ai_search_cached(store, norm, today)
+        if res is not None:
+            _emit("done", res)
+            return res
 
     bk = backend or cfg.ai_search_backend
     meter = {"usd": 0.0, "in": 0, "out": 0, "calls": 0}      # 실제 비용·토큰 누적
@@ -3716,6 +3739,7 @@ def ai_search(store: Store, cfg: Config, query: str, today: str,
         "items": ordered[:top], "others": ordered[top:top + 10],
         "candidate_count": ncand, "backend": bk, "cost": meter,
         "from_cache": False,
+        "as_of": today,              # 이 결과가 맞는 날 — ai_search_cached 가 견준다
     }
     # 캐시는 항상 갱신 — '새로 찾기'(use_cache=False)로 재실행한 결과도 저장해
     # 다음 조회부터 최신 결과가 나오게 한다(읽기만 use_cache 로 우회).
