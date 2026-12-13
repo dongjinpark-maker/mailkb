@@ -18,7 +18,7 @@ AI 코딩 에이전트가 먼저 읽는 문서. 무엇을 만들고 있는지는
 
 1. **표준 라이브러리만.** 코어에 서드파티 의존을 추가하지 않는다. 예외는
    Windows의 `pywin32`(COM) 하나뿐이고, 그것도 `sources/outlook_com.py` 안에서만
-   import 한다. `requirements.txt`가 없는 것은 의도다.
+   import 한다(예외 하나: 웹의 배경 동기화 스레드가 COM 초기화에 `pythoncom` 을 부른다). `requirements.txt`가 없는 것은 의도다.
 2. **AI는 opt-in.** AI 호출은 사용자가 명시적으로 고른 명령에서만 일어나고, 전부
    `review.ai_run`(stdin→stdout subprocess)을 거친다. SDK도 API 키도 쓰지 않는다.
    새 AI 기능은 반드시 이 계약 위에 얹는다.

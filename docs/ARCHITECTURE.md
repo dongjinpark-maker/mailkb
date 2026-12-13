@@ -44,12 +44,14 @@
 ### 설계 원칙 다섯
 
 1. **표준 라이브러리만.** 코어에 서드파티 의존이 없다. Windows의 `pywin32`가
-   유일한 예외이고 `sources/outlook_com.py` 안에 격리돼 있다. 사내 PC에서
+   유일한 예외이고 `sources/outlook_com.py` 안에 격리돼 있다(웹의 배경 동기화
+   스레드가 COM 초기화에 `pythoncom` 을 한 번 부르는 것이 전부다). 사내 PC에서
    패키지 설치 승인을 받는 비용이 기능 하나보다 비싸다는 판단이다.
 2. **AI는 opt-in.** 결정론 경로가 항상 먼저 있고, AI는 그 위에 얹히는 층이다.
-   관문은 **`--ai` 플래그 또는 명령 자체**다 — `ask`(분석)와 `diagnose`(백엔드 점검)는
-   그 자체가 AI 명령이라 플래그가 없다. 그 밖의 모든 명령은 `--ai` 없이 네트워크
-   호출이 0이다(§8 명령표의 AI 열이 기준).
+   관문은 **`--ai` 플래그 또는 명령 자체**다 — `ask <질문>`·`ask --person`(분석),
+   `thread-diag`·`person-diag`(현안 브리핑), `diagnose`(백엔드 점검)는 그 자체가 AI
+   명령이라 플래그가 없다(`ask --history`·`--show`·`--context` 는 부르지 않는다).
+   그 밖의 모든 명령은 `--ai` 없이 네트워크 호출이 0이다(§8 명령표의 AI 열이 기준).
 3. **AI 산출은 초안, 확정은 사람.** 수확된 암묵지 후보는 대기 상태로 쌓이고
    사람이 [지식으로 저장]/[유보]를 누른다. 저장된 것만 md 파일이 되어
    검색·분석의 재료가 된다(§6.6b).
@@ -78,7 +80,7 @@ Outlook (원본·hot, COM)
       │
       ├── CLI:  ls · search · show · thread · review · ask · weekly · stats
       ├── Web:  Minerva (localhost, 좌/우 분할 SPA)
-      └── vault/ (마크다운)  daily/ · weekly/ · notes/ · knowledge/
+      └── vault/ (마크다운)  daily/ · weekly/ · notes/ · knowledge/ · memo/ · wiki/
 ```
 
 - 원본과 첨부는 Outlook에 그대로 둔다. `GetItemFromID`(EntryID)로 O(1) 참조하고,
@@ -92,6 +94,7 @@ Outlook (원본·hot, COM)
                      threads(요약·스레딩) · 모든 파생 테이블
   복구 안 됨          knowledge_candidates(저장/유보 이력) · ask_cache(분석 이력)
   (백업 필수)         people_dossier(인물 요약) · action_overrides(신호 해제)
+                     report_done(처리함) · 스레드의 현안 브리핑
                      messages.flagged / threads.hidden · vault/
   ```
 
@@ -102,8 +105,9 @@ AI 비용은 입력량에 비례하므로, AI에 닿기 전에 네 번 줄인다
 ```
 ① 노이즈 필터      발신자·도메인·제목 패턴으로 제외
 ② 인용 제거        "새로 쓰인 부분"만 남김  (합성 282통 실측 절감 86%)
-③ 롤링 요약 캐시   스레드 요약은 신규분만 갱신
-④ 하루 1회 분석    실시간 호출 없음
+③ 누를 때만        스레드 요약(현안 브리핑)은 사람이 버튼을 누른 스레드에만 만든다
+                   (자동 롤링 요약은 2026-08-15 삭제)
+④ 배경 호출 없음   화면을 열어 두는 것만으로는 AI 가 돌지 않는다
 ```
 
 ②가 핵심이다. 검색 품질과 AI 토큰을 동시에 개선한다 — 12통짜리 스레드에서
@@ -113,7 +117,7 @@ AI 비용은 입력량에 비례하므로, AI에 닿기 전에 네 번 줄인다
 
 ## 3. 모듈 지도
 
-`mailkb/` 아래 18개 모듈, 약 22,100줄. 모듈은 크지만 책임은 하나씩이다.
+`mailkb/` 아래 25개 모듈, 약 37,900줄(2026-12-13). 모듈은 크지만 책임은 하나씩이다.
 
 ### 수집·저장
 
@@ -121,7 +125,7 @@ AI 비용은 입력량에 비례하므로, AI에 닿기 전에 네 번 줄인다
 |---|---|---|
 | `sources/base.py` | 소스 독립 데이터 모델 | `MailRecord`, `Source` 프로토콜. 모든 소스는 **시간순**으로 내보낸다 |
 | `sources/outlook_com.py` | 클래식 Outlook COM 어댑터 | Windows 전용, 지연 import. **받은편지함 서브트리 + 보낸편지함**을 `heapq.merge`로 시간순 병합(§6.7). `probe_outlook` 은 `doctor` 전용 읽기 프로브 |
-| `sources/fake.py` | 결정론 한국어 합성 코퍼스 | 시드 42, 282통/169스레드. 실제 함정(전체 재인용·12–14통 스레드·별칭 발신·스팸)을 일부러 재현 |
+| `sources/fake.py` | 결정론 한국어 합성 코퍼스 | 시드 42, 약 280통/170스레드(날짜가 실행일 기준이라 한두 통 달라진다). 실제 함정(전체 재인용·12–14통 스레드·별칭 발신·스팸)을 일부러 재현 |
 | `clean.py` | 본문 정제 | `extract_new_content`, `sanitize_html`, `html_to_markdown` |
 | `store.py` | SQLite 인덱스 계층 | `Store.ingest`, `Store.search`, `_ensure_derived_state` |
 
@@ -132,6 +136,7 @@ AI 비용은 입력량에 비례하므로, AI에 닿기 전에 네 번 줄인다
 | `features.py` | 메시지당 신호 비트 (수집 시 1회) | `classify_message`, `sentence_gate`, `FEATURE_VERSION` |
 | `actions.py` | 스레드 행동 판정 (회신 필요/확인 후보/없음) | `evaluate`, `classify_threads` |
 | `search.py` | 질의 DSL 파서 (DB 무관, 순수 — 나중에 독립 검색 도구로 떼어낼 수 있게 한 것) | `parse_query`, `build_match` |
+| `promises.py` | 내 약속·받을 것 추적과 기한 날짜 계산 — 내가 쓴 확정 문장만 인용과 함께 | `extract`, `extract_owed`, `resolve_when` |
 | `terms.py` | 인물별 업무 어휘 지도 | `analyze`, `profile_signature`, 3단계 버전 키(§4) |
 
 ### 지식화 (AI 선택)
@@ -156,6 +161,7 @@ AI 비용은 입력량에 비례하므로, AI에 닿기 전에 네 번 줄인다
 | `galaxy.py` | `/stats/galaxy` 메일 은하 — 지난 메일 흐름 다시 보기(WebGL2). 자료 생성 + 화면 스크립트·스타일 | `build`, `pick_days`, `JS`, `CSS` |
 | `museum.py` | `/stats/museum` 사라진 단어 박물관 — 낱말별 달 집계(배경 잡이 쓴다) + 전시품 선정 + 화면·스크립트·스타일. AI 없음 | `refresh`, `is_current`, `load`, `render`, `entry_card` |
 | `cli.py` | argparse CLI | `main`, `cmd_*` |
+| `doctor.py` | 사전 점검(`doctor`) — 수집 전에 이 PC 에서 되는지 답한다. AI 호출 0, 아무것도 만들지 않는다 | `run` |
 | `config.py` | 설정 로드·노이즈 정책·AI 백엔드 해석 | `Config`, `load`, `ai_cmd` |
 
 ---
