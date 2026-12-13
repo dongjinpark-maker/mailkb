@@ -12825,9 +12825,9 @@ class TestWeb(unittest.TestCase):
         # 없지만, 나중에 r 접두어가 빠질 수 있으니 함께 지킨다.
         # 서빙하는 JS 자산은 **목록에서** 가져온다 — 자산이 늘 때 여기를 빠뜨려
         # 조용히 커버리지가 새는 것을 막는다(유일한 인벤토리형 테스트다).
-        from mailkb import galaxy
+        from mailkb import galaxy, museum
         blobs = [("_CSS", self.web._CSS), ("report.CSS", report.CSS),
-                 ("galaxy.CSS", galaxy.CSS)]
+                 ("galaxy.CSS", galaxy.CSS), ("museum.CSS", museum.CSS)]
         blobs += [(path, get()) for path, get in self.web._JS_ASSETS.items()]
         self.assertIn("/appwin.js", dict(blobs))
         for name, blob in blobs:
@@ -23995,6 +23995,582 @@ class TestGalaxy(unittest.TestCase):
         self.assertNotIn("\\", css)
         self.assertNotIn("url(", css)
         self.assertEqual(sorted({f"U+{ord(c):04X}" for c in css if 0x80 <= ord(c) <= 0x9F}), [])
+
+
+class TestMuseum(unittest.TestCase):
+    """사라진 단어 박물관(/stats/museum) — 한때 자주 쓰다가 오래 안 나온 낱말.
+
+    AI 를 부르지 않는다. 세는 일은 배경 잡(museum.refresh)만 하고 화면은 읽기만 한다
+    (불변식 9). 새 메일은 도착 순번으로 가려 더한다(불변식 8).
+    """
+
+    TODAY = "2026-07-20"
+
+    def setUp(self):
+        from mailkb import museum, web
+        self.museum, self.web = museum, web
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = Config(home=Path(self.tmp.name), my_addresses=[ME],
+                          my_names=["김도현"], ignore_senders=["noreply"],
+                          internal_domains=["corp.example"])
+        self.store = Store(Path(self.tmp.name) / "t.sqlite", [ME], ["김도현"], noise=self.cfg)
+        self.addCleanup(lambda: self.store.close())
+        self.n = 0
+        recs = []
+        d0 = date(2025, 11, 3)
+        # ① 끝난 과제 — 나흘마다 40통, 스레드 셋. 열에 일곱 통에는 '셋업 여유'가 함께 나온다.
+        # '셋업' 앞에는 늘 쓰는 말('회의')이, 뒤에는 저만 붙어 다니는 말('여유')이 온다
+        heads = {}
+        for i in range(40):
+            subj = f"타이밍 클로저 {i % 3 + 1}차"
+            body = "타이밍 클로저 진행 상황입니다."
+            if i % 10 < 7:
+                body += " 회의 셋업 여유 확인 바랍니다."
+            mid = self._rec(recs, "yoon@corp.example", ("RE: " if subj in heads else "") + subj,
+                            d0 + timedelta(days=4 * i), body, reply_to=heads.get(subj, ""),
+                            name="윤성호 책임")
+            heads.setdefault(subj, mid)
+        self.gone_last = d0 + timedelta(days=4 * 39)
+        # ② 늘 쓰는 말 — 매주, 기준일까지
+        for i in range(38):
+            self._rec(recs, "kim@corp.example", "주간 회의", d0 + timedelta(days=7 * i),
+                      "이번 주 회의 상황 공유드립니다.", name="김민수 팀장")
+        # ③ 조용해지는 중 — 기준일 40일 전이 마지막
+        for i in range(6):
+            self._rec(recs, "lee@corp.example", f"보드 브링업 {i % 2 + 1}차",
+                      date(2026, 5, 6) + timedelta(days=7 * i), "브링업 점검 결과입니다.",
+                      name="이서연 선임")
+        # ④ 스레드 하나짜리 소동 — 걸리면 안 된다
+        head = self._rec(recs, "choi@corp.example", "워크숍 장소 투표", date(2026, 2, 2),
+                         "워크숍 장소를 골라 주세요.")
+        for i in range(1, 8):
+            self._rec(recs, "choi@corp.example", "RE: 워크숍 장소 투표",
+                      date(2026, 2, 2) + timedelta(days=3 * i), "워크숍 날짜도 정합시다.",
+                      reply_to=head)
+        # ⑤ 자동 발송 — 세지 않는다
+        for i in range(10):
+            self._rec(recs, "noreply@corp.example", f"나이틀리 리포트 {i}",
+                      date(2025, 12, 1) + timedelta(days=3 * i), "나이틀리 스모크 통과.")
+        # ⑥ 사람 이름 · 일련번호 — 걸리면 안 된다
+        self._rec(recs, "han@corp.example", "인사", date(2026, 1, 5), "잘 부탁드립니다.",
+                  name="한예린 주임")
+        for i in range(8):
+            self._rec(recs, "kim@corp.example", f"인수인계 {i % 2 + 1}차",
+                      date(2026, 1, 6) + timedelta(days=4 * i),
+                      "한예린 주임 인수인계 자료입니다. PRJ-48213 결함도 넘깁니다.")
+        # ⑦ 드문드문 쓰는 흔한 말 — 40일에 한 번. 우연히 비었을 뿐이다
+        for i in range(5):
+            self._rec(recs, "park@corp.example", f"견적 {i % 2 + 1}차",
+                      date(2025, 11, 10) + timedelta(days=40 * i), "견적 보냅니다.")
+        recs.sort(key=lambda r: r.sent_on)
+        self.store.ingest(recs)
+
+    def _rec(self, out, sender, subject, day, body, reply_to="", name="", to=(ME,)):
+        self.n += 1
+        mid = f"<mz{self.n}@t>"
+        out.append(MailRecord(
+            message_id=mid, subject=subject, sender_name=name or sender.split("@")[0],
+            sender_addr=sender, to=list(to), sent_on=f"{day.isoformat()}T10:00:00",
+            body_text=body, in_reply_to=reply_to, references=[reply_to] if reply_to else []))
+        return mid
+
+    def _refresh(self, today=None):
+        return self.museum.refresh(self.store, self.cfg, today or self.TODAY)
+
+    def _load(self, today=None):
+        return self.museum.load(self.store, self.cfg, today or self.TODAY)
+
+    def _total(self, term):
+        row = self.store.db.execute(
+            "SELECT total FROM word_life WHERE term=?", (term,)).fetchone()
+        return row[0] if row else None
+
+    def test_a_once_busy_word_that_went_quiet_is_an_exhibit(self):
+        self._refresh()
+        d = self._load()
+        self.assertTrue(d["ready"])
+        self.assertEqual(d["asof"], self.TODAY)
+        names = [e["name"] for e in d["exhibits"]]
+        top = d["exhibits"][0]
+        # 늘 붙어 다니는 두 낱말은 한 이름으로 — 반쪽 이름 둘('타이밍'·'클로저')이 아니다.
+        # 앞뒤로 다 붙는 말이 있으면 서로만 붙어 다니는 쪽이다('클로저 상황'·'회의 셋업'이 아니다)
+        self.assertEqual(top["name"], "타이밍 클로저")
+        self.assertNotIn("타이밍", names)
+        self.assertNotIn("클로저", names)
+        self.assertEqual(top["total"], 40)
+        self.assertEqual(top["threads"], 3)
+        self.assertEqual(top["last"], self.gone_last.isoformat())
+        self.assertEqual(top["gone"], (date.fromisoformat(self.TODAY) - self.gone_last).days)
+        self.assertEqual(sum(top["counts"]), 40)
+        self.assertEqual(top["who"], ["yoon@corp.example"])
+        # 같은 메일에서 함께 살다 간 말은 따로 걸지 않고 곁들인다
+        self.assertEqual(top["kin"], ["셋업 여유"])
+        self.assertNotIn("셋업 여유", names)
+        # 걸리면 안 되는 것들
+        flat = " ".join(names + [k for e in d["exhibits"] for k in e["kin"]])
+        for bad in ("회의", "상황", "워크숍", "장소", "나이틀리", "스모크", "한예린",
+                    "PRJ", "48213", "견적"):
+            self.assertNotIn(bad, flat, bad)
+        # 30~59일째 조용한 말은 전시품이 아니라 '조용해지는 중'
+        fading = [e["name"] for e in d["fading"]]
+        self.assertTrue(any("브링업" in n for n in fading), fading)
+        self.assertFalse(any("브링업" in n for n in names))
+        for e in d["fading"]:
+            self.assertTrue(self.museum.FADE_DAYS <= e["gone"] < self.museum.GONE_DAYS)
+
+    def test_why_each_decoy_is_left_out(self):
+        self._refresh()
+        skip = {}
+        for r in self.store.db.execute("SELECT term, detail FROM word_exhibits"):
+            skip[r["term"]] = json.loads(r["detail"]).get("skip")
+        self.assertEqual(skip.get("워크숍"), "one-thread")        # 살펴봤고, 스레드가 하나라 안 건다
+        self.assertIsNone(self._total("나이틀리"))                 # 자동 발송은 세지도 않는다
+        self.assertEqual(self._total("견적"), 5)                   # 셌지만 드문드문이라 후보가 아니다
+        self.assertNotIn("견적", skip)
+        self.assertNotIn("prj-48213", skip)                        # 꼴에서 걸러 살펴보지도 않는다
+        self.assertEqual(self._total("prj-48213"), 8)
+        self.assertNotIn("한예린", skip)                           # 사람 이름
+        st = self.museum._state(self.store.db)
+        total = self.store.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        self.assertEqual(st["mails"], total - 10)                  # 자동 발송 10통만 빠졌다
+
+    def test_shape_rules(self):
+        ok = self.museum._shape_ok
+        for word in ("타이밍", "NPX-200", "vllm", "테이프아웃", "종합", "도입", "학습", "평가"):
+            self.assertTrue(ok(word), word)
+        for word in ("prj-48213", "v1.2.3", "cve-2026-31337",      # 숫자가 절반을 넘는다
+                     "올랐", "좁혔", "하겠", "보냈",                # 받침 ㅆ — 서술어
+                     "줄었습니다", "보냈으나", "검토하여", "필요하다고",
+                     "a" * 41):
+            self.assertFalse(ok(word), word)
+        dense = self.museum._dense
+        self.assertTrue(dense(40, "2025-11-03", "2026-04-08"))
+        self.assertFalse(dense(5, "2025-11-10", "2026-04-19"))     # 160일에 5통
+        self.assertFalse(dense(30, "2026-01-01", "2026-01-10"))    # 열흘의 소동
+
+    def test_lexer_gives_the_same_words_as_the_vocabulary_map(self):
+        """세는 쪽은 빠른 길을 따로 쓴다 — 어휘 지도의 추출과 낱말이 어긋나면 안 된다."""
+        from mailkb import terms
+        lexer = self.museum._Lexer()
+        samples = [
+            ("타이밍 클로저 현황 공유드립니다. hold 위반이 줄었습니다. rev.B 보드는 "
+             "https://x.example/a 참고. NPX-200 검토 부탁드립니다.\n--\n김도현\n내선 1234",
+             "RE: [NPX-200] PoC 데모 일정"),
+            ("", "FW: vLLM 전환"),
+            ("GPU 증설 견적: 3사 비교; 다음 주 회의! 문의는 a.b@corp.example 로.", ""),
+            ("첫 줄\n둘째 줄은 길다 그리고 타이밍 클로저 타이밍 클로저\n\n셋째", "주간 회의"),
+        ]
+        for _ in range(2):                                         # 두 번째는 기억해 둔 것으로
+            for body, subject in samples:
+                feat = terms.extract_features(body, subject)
+                want = {t for part in ("subject", "body") for s in feat[part] for t in s}
+                self.assertEqual(lexer.keys(body, subject), want)
+                head, main = lexer.split(body, subject)
+                self.assertEqual([[k for k, _ in s] for s in head], feat["subject"])
+                self.assertEqual([[k for k, _ in s] for s in main], feat["body"])
+
+    def test_months_text_round_trip(self):
+        m = self.museum
+        text = m._fmt_months({m._mi("2025-11"): 3, m._mi("2026-02"): 12})
+        self.assertEqual(text, "2025-11:3,,,12")
+        self.assertEqual(m._parse_months(text), {m._mi("2025-11"): 3, m._mi("2026-02"): 12})
+        self.assertEqual(m._parse_months(""), {})
+        self.assertEqual(m._parse_months("엉뚱한 값"), {})
+
+    def test_new_mail_is_added_not_recounted_and_a_returning_word_comes_down(self):
+        self._refresh()
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, self.TODAY))
+        before = self.museum._state(self.store.db)
+        self.assertEqual(self._total("회의"), 66)                  # 주간 38 + 과제 메일 28
+        recs = []
+        self._rec(recs, "kim@corp.example", "주간 회의", date(2026, 7, 21),
+                  "이번 주 회의 상황 공유드립니다.")
+        self._rec(recs, "yoon@corp.example", "타이밍 클로저 재개", date(2026, 7, 21),
+                  "타이밍 클로저 다시 시작합니다.")
+        self.store.ingest(recs)
+        today = "2026-07-21"
+        self.assertFalse(self.museum.is_current(self.store, self.cfg, today))
+        with mock.patch.object(self.museum._Lexer, "keys", autospec=True,
+                               side_effect=self.museum._Lexer.keys) as keys:
+            self.museum.refresh(self.store, self.cfg, today)
+        self.assertEqual(keys.call_count, 2)                       # 새 두 통만 — 살펴볼 후보도 없었다
+        after = self.museum._state(self.store.db)
+        self.assertEqual(after["mails"], before["mails"] + 2)
+        self.assertEqual(self._total("회의"), 67)                  # 두 배가 되지 않는다
+        self.assertEqual(self._total("클로저"), 41)
+        d = self.museum.load(self.store, self.cfg, today)
+        self.assertNotIn("타이밍 클로저", [e["name"] for e in d["exhibits"]])   # 다시 나왔다
+        self.assertEqual(self.store.db.execute(
+            "SELECT COUNT(*) FROM word_exhibits WHERE term IN ('타이밍', '클로저')").fetchone()[0], 0)
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, today))
+
+    def test_a_returned_word_is_not_shown_from_its_old_placard(self):
+        """세기는 끝났는데 전시 목록을 맞추다 꺼졌다 — 읽는 쪽이 낱말 행과 대조해 거른다."""
+        self._refresh()
+        recs = []
+        self._rec(recs, "yoon@corp.example", "타이밍 클로저 재개", date(2026, 7, 20),
+                  "타이밍 클로저 다시 시작합니다.")
+        self.store.ingest(recs)
+        with mock.patch.object(self.museum, "_curate", side_effect=RuntimeError("꺼짐")):
+            with self.assertRaises(RuntimeError):
+                self._refresh()
+        self.assertEqual(self._total("클로저"), 41)                # 세기는 저장됐다
+        self.assertEqual(self.store.db.execute(
+            "SELECT COUNT(*) FROM word_exhibits WHERE term='클로저'").fetchone()[0], 1)
+        self.assertNotIn("타이밍 클로저", [e["name"] for e in self._load()["exhibits"]])
+        # 세기만 끝난 것은 '맞췄다'가 아니다 — 다음에 열면 고르기를 다시 한다
+        self.assertFalse(self.museum.is_current(self.store, self.cfg, self.TODAY))
+        self._refresh()
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, self.TODAY))
+        self.assertEqual(self._total("클로저"), 41)                # 다시 세지는 않았다
+        self.assertEqual(self.store.db.execute(
+            "SELECT COUNT(*) FROM word_exhibits WHERE term='클로저'").fetchone()[0], 0)
+
+    def test_backfilled_old_mail_is_counted_by_arrival_order(self):
+        """뒤늦게 들어온 옛 메일은 번호(id)가 작다 — 도착 순번으로 가려야 세진다(불변식 8)."""
+        self._refresh()
+        recs = []
+        self._rec(recs, "yoon@corp.example", "타이밍 클로저 1차", date(2025, 12, 1),
+                  "타이밍 클로저 옛 메일입니다.")
+        self.store.ingest(recs)
+        row = self.store.db.execute(
+            "SELECT id, ingest_seq FROM messages WHERE message_id=?", (recs[0].message_id,)).fetchone()
+        self.assertLess(row["id"], self.store.db.execute("SELECT MAX(id) FROM messages").fetchone()[0])
+        self.assertFalse(self.museum.is_current(self.store, self.cfg, self.TODAY))
+        self._refresh()
+        self.assertEqual(self._total("클로저"), 41)
+        top = self._load()["exhibits"][0]
+        self.assertEqual((top["name"], top["total"]), ("타이밍 클로저", 41))   # 설명판도 다시 만든다
+
+    def test_reads_never_write(self):
+        m = self.museum
+        db = self.store.db
+        def tables():
+            return {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        base = tables()
+        # 아직 안 셌다 — 화면을 그려도 표가 생기지도, 세기 시작하지도 않는다
+        self.assertFalse(m.has_index(self.store))
+        self.assertFalse(m.is_current(self.store, self.cfg, self.TODAY))
+        self.assertFalse(self._load()["ready"])
+        changes = db.total_changes
+        page = m.render(self.store, self.cfg, self.TODAY)
+        card = m.entry_card(self.store, self.cfg, self.TODAY)
+        self.assertEqual(tables(), base)
+        self.assertEqual(db.total_changes, changes)
+        self.assertFalse(db.in_transaction)
+        self.assertIn("data-museum-running", page)                 # 세는 중이라고 말한다
+        self.assertIn("박물관 열기", card)
+        self.assertNotIn("타이밍", card)
+        # 센 뒤에도 읽는 길은 읽기만 한다
+        self._refresh()
+        changes = db.total_changes
+        for today in (self.TODAY, "2026-09-01"):
+            m.is_current(self.store, self.cfg, today)
+            m.load(self.store, self.cfg, today)
+            m.render(self.store, self.cfg, today, sel="타이밍 클로저", gone=120, sort="peak")
+            m.entry_card(self.store, self.cfg, today)
+            self.web.render_museum_page(self.store, self.cfg, {"w": ["없는 말"]}, today)
+            self.web.render_stats_page(self.store, self.cfg, today)
+        self.assertEqual(db.total_changes, changes)
+        self.assertFalse(db.in_transaction)
+
+    def test_hidden_thread_is_counted_but_never_listed(self):
+        """숨김은 '조용히 하라'다 — 집계는 그대로 세고, 메일 목록에는 올리지 않는다."""
+        self._refresh()
+        last = self.store.db.execute(
+            "SELECT id, thread_id, subject FROM messages WHERE new_content LIKE '%타이밍 클로저%' "
+            "ORDER BY sent_on DESC, id DESC LIMIT 1").fetchone()
+        page = self.museum.render(self.store, self.cfg, self.TODAY)
+        self.assertIn(f"/thread/{last['thread_id']}#msg-{last['id']}", page)
+        self.store.hide_thread(last["thread_id"], True)
+        page = self.museum.render(self.store, self.cfg, self.TODAY)
+        self.assertNotIn(f"/thread/{last['thread_id']}", page)
+        top = self._load()["exhibits"][0]
+        self.assertEqual((top["name"], top["total"]), ("타이밍 클로저", 40))
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, self.TODAY))   # 다시 셀 일이 아니다
+
+    def test_noise_rule_change_recounts_from_scratch(self):
+        self._refresh()
+        self.assertIsNone(self._total("나이틀리"))
+        # 판정 표면이 web 의 노이즈 캐시와 같아야 한다 — 한쪽만 늘면 낡은 집계가 남는다
+        self.assertEqual(self.museum._noise_surface(self.cfg),
+                         [list(x) for x in self.web._noise_config_version(self.cfg)])
+        self.cfg.ignore_senders = []
+        self.assertFalse(self.museum.is_current(self.store, self.cfg, self.TODAY))
+        self._refresh()
+        self.assertEqual(self._total("나이틀리"), 10)
+        self.assertEqual(self._total("회의"), 66)                  # 더해지지 않고 다시 셌다
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, self.TODAY))
+
+    def test_interrupted_count_resumes_without_double_counting(self):
+        m = self.museum
+        real = m._merge
+        calls = []
+
+        def flaky(db, acc):
+            calls.append(len(acc))
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real(db, acc)
+
+        with mock.patch.object(m, "_BATCH", 30), mock.patch.object(m, "_FLUSH", 30):
+            with mock.patch.object(m, "_merge", side_effect=flaky):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self._refresh()
+            self.store.db.rollback()
+            st = m._state(self.store.db)
+            self.assertEqual(st["seq"], 30)                        # 첫 묶음까지만 저장됐다
+            self.assertFalse(st["done"])
+            self.assertFalse(self._load()["ready"])                # 덜 센 것을 전시하지 않는다
+            self._refresh()
+        self.assertEqual(self._total("회의"), 66)
+        self.assertEqual(self._total("클로저"), 40)
+        self.assertEqual(self._load()["exhibits"][0]["name"], "타이밍 클로저")
+
+    def test_stale_mailbox_is_measured_from_its_last_mail(self):
+        """며칠 동기화를 안 했다고 모든 낱말이 사라진 것이 되면 안 된다."""
+        far = "2027-03-01"
+        self._refresh(far)
+        d = self._load(far)
+        self.assertEqual(d["asof"], self.TODAY)                    # 마지막 메일 날짜
+        names = " ".join(e["name"] for e in d["exhibits"])
+        self.assertNotIn("회의", names)
+        self.assertEqual(d["exhibits"][0]["gone"],
+                         (date.fromisoformat(self.TODAY) - self.gone_last).days)
+        page = self.museum.render(self.store, self.cfg, far)
+        self.assertIn("마지막 메일(2026.07.20)을 오늘로 봅니다", page)
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, far))
+
+    def test_user_stop_list_takes_a_word_down(self):
+        self._refresh()
+        self.cfg.raw = {"museum": {"stop": ["타이밍 클로저"]}}
+        names = [e["name"] for e in self._load()["exhibits"]]
+        self.assertNotIn("타이밍 클로저", names)
+        self.assertTrue(self.museum.is_current(self.store, self.cfg, self.TODAY))   # 다시 세지 않는다
+        self.cfg.raw = {"museum": {"stop": ["클로저"]}}            # 낱말 하나로도 내린다
+        self.assertNotIn("타이밍 클로저", [e["name"] for e in self._load()["exhibits"]])
+
+    def test_page_shows_rows_placard_and_links(self):
+        self._refresh()
+        page = self.web.render_museum_page(self.store, self.cfg, {}, self.TODAY)
+        self.assertIn("<h3>타이밍 클로저</h3>", page)
+        self.assertIn("<script src='/museum.js'></script>", page)
+        self.assertNotIn("data-museum-running", page)
+        self.assertNotIn("http-equiv='refresh'", page)
+        self.assertIn("함께 사라진 말", page)
+        self.assertIn("윤성호 책임", page)                         # 함께 자주 나온 사람 — 이름으로
+        self.assertIn("조용해지는 중", page)
+        self.assertIn("href='/stats/museum?gone=120'", page)
+        self.assertIn("href='/stats/museum?sort=peak'", page)
+        self.assertRegex(page, r"href='/thread/\d+#msg-\d+'")
+        self.assertIn("href='/search?q=%ED%83%80%EC%9D%B4%EB%B0%8D%20%ED%81%B4%EB%A1%9C%EC%A0%80'", page)
+        rows = re.findall(r"<a class='mz-row[^']*' data-mz href='([^']+)'", page)
+        self.assertEqual(len(rows), len(self._load()["exhibits"]))
+        # 주소가 곧 상태다 — 고른 낱말·조건이 주소에 실린다
+        other = self._load()["exhibits"][-1]
+        page2 = self.web.render_museum_page(
+            self.store, self.cfg, {"w": [other["key"]], "sort": ["peak"]}, self.TODAY)
+        self.assertIn(f"<h3>{other['name']}</h3>", page2)
+        # 조건 단추는 고른 낱말을 데리고 간다 — 조건을 바꿔도 설명판이 첫 줄로 돌아가지 않게
+        self.assertRegex(page2, r"class='mz-chip on' data-mz href='/stats/museum\?sort=peak&amp;w=%[^']+'")
+        self.assertRegex(page2, r"href='/stats/museum\?gone=120&amp;sort=peak&amp;w=%[^']+'")
+        # 없는 낱말·엉뚱한 조건은 첫 줄과 기본값으로
+        page3 = self.web.render_museum_page(
+            self.store, self.cfg, {"w": ["<b>없는 말</b>"], "gone": ["x"], "sort": ["?"]}, self.TODAY)
+        self.assertIn("<h3>타이밍 클로저</h3>", page3)
+        self.assertNotIn("<b>없는 말</b>", page3)
+        # 1년 넘게 조용한 것은 없다 — 빈 전시실이라고 말한다
+        page4 = self.web.render_museum_page(self.store, self.cfg, {"gone": ["365"]}, self.TODAY)
+        self.assertIn("이 조건에 맞는 전시품이 없습니다", page4)
+
+    def test_names_and_subjects_are_escaped(self):
+        recs = []
+        for i in range(8):
+            self._rec(recs, "evil@corp.example", f"<img src=x> 가오리 {i % 2 + 1}차",
+                      date(2026, 3, 2) + timedelta(days=3 * i), "가오리 프로젝트 <script>alert(1)</script>",
+                      name="<i>악당</i>")
+        self.store.ingest(recs)
+        self._refresh()
+        key = next(e["key"] for e in self._load()["exhibits"]
+                   if "가오리" in " ".join([e["name"]] + e["kin"]))
+        page = self.web.render_museum_page(self.store, self.cfg, {"w": [key]}, self.TODAY)
+        self.assertIn("가오리", page)
+        self.assertIn("alert", page)                               # 글자로는 보인다
+        for raw in ("<img src=x>", "<script>alert", "<i>악당</i>"):
+            self.assertNotIn(raw, page, raw)
+        self.assertIn("&lt;img src=x&gt;", page)
+        self.assertIn("&lt;i&gt;악당&lt;/i&gt;", page)
+
+    def test_entry_card_on_stats_page(self):
+        page = self.web.render_stats_page(self.store, self.cfg, self.TODAY)
+        self.assertIn("사라진 단어", page)
+        self.assertIn("박물관 열기", page)                         # 아직 안 셌다 — 문만 둔다
+        self.assertNotIn("mz-entry'", page)
+        self.assertFalse(self.museum.has_index(self.store))        # 통계를 연 것만으로 세지 않는다
+        self._refresh()
+        page = self.web.render_stats_page(self.store, self.cfg, self.TODAY)
+        self.assertIn("<div class='mz-entry'>", page)
+        self.assertIn("<div class='ew'>타이밍 클로저</div>", page)
+        self.assertIn("모두 보기", page)
+        # 메일이 없는 메일함에는 입구도 없다
+        empty = Store(Path(self.tmp.name) / "empty.sqlite", [ME], ["김도현"], noise=self.cfg)
+        self.addCleanup(empty.close)
+        self.assertEqual(self.museum.entry_card(empty, self.cfg, self.TODAY), "")
+        self.assertIn("메일이 없습니다", self.museum.render(empty, self.cfg, self.TODAY))
+        self.assertEqual(self.museum.refresh(empty, self.cfg, self.TODAY), {})
+        self.assertTrue(self.museum.is_current(empty, self.cfg, self.TODAY))
+
+    def test_wait_and_error_states_say_what_is_happening(self):
+        m = self.museum
+        page = m.render(self.store, self.cfg, self.TODAY,
+                        job={"running": True, "stage": "count", "done": 1200, "total": 4800})
+        self.assertIn("1,200 / 4,800통", page)
+        self.assertIn("width:25%", page)
+        self.assertIn("data-museum-running", page)
+        page = m.render(self.store, self.cfg, self.TODAY,
+                        job={"running": False, "error": "database is <locked>"})
+        self.assertIn("낱말을 세지 못했습니다", page)
+        self.assertIn("database is &lt;locked&gt;", page)
+        self.assertNotIn("data-museum-running", page)              # 실패한 화면은 되풀이해 묻지 않는다
+        self._refresh()
+        page = m.render(self.store, self.cfg, self.TODAY, job={"running": True, "stage": "count"})
+        self.assertIn("새로 온 메일을 반영하는 중", page)          # 옛 집계를 보이며 말한다
+        self.assertIn("<h3>타이밍 클로저</h3>", page)
+        self.assertIn("data-museum-running", page)
+        # 진행 화면에는 JS 꺼짐 폴백(새로고침)이 붙는다
+        with self.web._museum_lock:
+            self.web._museum_job.update(running=True, stage="count", done=0, total=0)
+        self.addCleanup(lambda: self.web._museum_job.update(running=False, error=""))
+        full = self.web.render_museum_page(self.store, self.cfg, {}, self.TODAY)
+        self.assertIn("<noscript><meta http-equiv='refresh' content='2'></noscript>", full)
+
+    def test_job_marker_and_assets(self):
+        self.assertIn("data-museum-running", self.web._RUNNING_MARKERS)
+        self.assertIs(self.web._JS_ASSETS["/museum.js"](), self.museum.JS)
+        js, css = self.museum.JS, self.museum.CSS
+        # 메일 제목·이름은 남이 쓴 글이다 — 문자열을 HTML 로 다시 해석하지 않는다
+        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+                       "eval(", "new Function", "http://", "https://", "localStorage"):
+            self.assertNotIn(banned, js, banned)
+        self.assertEqual(set(re.findall(r"fetch\(([^,)]+)", js)), {"url"})
+        self.assertIn("a[data-mz]", js)
+        self.assertNotIn("\\", css)                                # CSS 는 raw 문자열이 아니다
+        self.assertNotIn("url(", css)
+        self.assertEqual(css.count("{"), css.count("}"))
+
+    def _get(self, home, path):
+        from mailkb import config as cfgmod
+        old = self.web._Handler.cfg
+        self.addCleanup(setattr, self.web._Handler, "cfg", old)
+        self.web._Handler.cfg = cfgmod.load(home)
+        raw = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n").encode()
+        h = self.web._Handler.__new__(self.web._Handler)
+        h.rfile, h.wfile = io.BytesIO(raw), io.BytesIO()
+        h.client_address, h.server, h.request = ("127.0.0.1", 1), None, None
+        h.log_message = lambda *a, **k: None
+        h.handle_one_request()
+        top, _, text = h.wfile.getvalue().partition(b"\r\n\r\n")
+        return top.split(b"\r\n")[0].decode().split(" ", 1)[1], text.decode("utf-8", "replace")
+
+    def _home_with_db(self, extra=""):
+        """처리기를 통과시킬 홈 — 설정 파일과 db.sqlite(지금 메일함의 사본)."""
+        home = self.tmp.name
+        self.store.close()
+        (Path(home) / "db.sqlite").write_bytes((Path(home) / "t.sqlite").read_bytes())
+        self.store = Store(Path(home) / "t.sqlite", [ME], ["김도현"], noise=self.cfg)
+        self._write_config(extra)
+        self.web._museum_job.update(running=False, error="", fin=None)
+        self.addCleanup(lambda: self.web._museum_job.update(running=False, error="", fin=None))
+        return home
+
+    def _write_config(self, extra=""):
+        (Path(self.tmp.name) / "config.toml").write_text(
+            f'my_addresses = ["{ME}"]\nmy_names = ["김도현"]\n'
+            '[filters]\nignore_senders = ["noreply"]\ninternal_domains = ["corp.example"]\n'
+            + extra, encoding="utf-8")
+
+    def _counted(self):
+        db = sqlite3.connect(str(Path(self.tmp.name) / "db.sqlite"))
+        try:
+            return bool(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='word_life'").fetchone())
+        finally:
+            db.close()
+
+    def _job_done(self):
+        fin = self.web._museum_job.get("fin")
+        self.assertIsNotNone(fin)                                  # 잡이 시작됐다
+        self.assertTrue(fin.wait(20))
+        self.assertEqual(self.web._museum_job["error"], "")
+        self.assertFalse(self.web._museum_job["running"])
+
+    def test_route_counts_in_the_background_and_then_serves(self):
+        """주소를 실제로 통과시킨다 — 요청은 읽기만 하고, 세는 것은 배경 잡이 한다."""
+        home = self._home_with_db("[museum]\nprecount = false\n")
+        # 미리 세기를 끈 설정 — 통계 화면은 세기를 깨우지 않는다
+        status, page = self._get(home, "/stats")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("박물관 열기", page)
+        self.assertIsNone(self.web._museum_job.get("fin"))
+        self.assertFalse(self._counted())
+        # 그래도 박물관을 열면 센다 — 요청은 잠깐 기다릴 뿐이다
+        status, page = self._get(home, "/stats/museum")
+        self.assertEqual(status, "200 OK")
+        self._job_done()
+        self.assertTrue(self._counted())
+        status, page = self._get(home, "/stats/museum")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("<h3>타이밍 클로저</h3>", page)
+        self.assertNotIn("data-museum-running", page)
+        status, page = self._get(home, "/stats")
+        self.assertIn("<div class='ew'>타이밍 클로저</div>", page)
+        status, js = self._get(home, "/museum.js")
+        self.assertEqual((status, js), ("200 OK", self.museum.JS))
+
+    def test_stats_page_wakes_the_count_without_waiting(self):
+        """미리 세기(기본) — 통계를 열면 세기를 깨워 두고, 박물관을 누를 즈음엔 끝나 있다."""
+        home = self._home_with_db()
+        status, page = self._get(home, "/stats")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("사라진 단어", page)
+        self._job_done()
+        self.assertTrue(self._counted())
+        status, page = self._get(home, "/stats")
+        self.assertIn("<div class='ew'>타이밍 클로저</div>", page)
+        # 세는 중에 그린 입구 카드는 그렇다고 말한다(읽기만 한다)
+        card = self.museum.entry_card(self.store, self.cfg, self.TODAY, counting=True)
+        self.assertIn("지금 배경에서 메일의 낱말을 세고 있습니다", card)
+        self.assertNotIn("타이밍", card)
+
+    def test_warmup_counts_after_the_app_starts(self):
+        """앱을 켜면 조금 뒤 미리 세어 둔다 — 박물관을 처음 여는 순간에 기다리지 않게."""
+        from mailkb import config as cfgmod
+        home = self._home_with_db()
+        going = threading.Event()
+        # 서버가 내려가는 중이면 시작하지 않는다
+        gone = threading.Event()
+        gone.set()
+        self.web._museum_warmup(cfgmod.load(home), gone, delay=5)
+        self.assertIsNone(self.web._museum_job.get("fin"))
+        # 끈 설정이면 기다리지도 않고 돌아온다
+        self._write_config("[museum]\nprecount = false\n")
+        t0 = time.time()
+        self.web._museum_warmup(cfgmod.load(home), going, delay=30)
+        self.assertLess(time.time() - t0, 5)
+        self.assertIsNone(self.web._museum_job.get("fin"))
+        self.assertFalse(self._counted())
+        # 기본 설정 — 센다. 화면을 열면 기다림 없이 전시품이 나온다
+        self._write_config()
+        self.web._museum_warmup(cfgmod.load(home), going, delay=0)
+        self._job_done()
+        self.assertTrue(self._counted())
+        status, page = self._get(home, "/stats/museum")
+        self.assertIn("<h3>타이밍 클로저</h3>", page)
+        self.assertNotIn("data-museum-running", page)
+        # 서버 시작이 이 예열을 건다
+        src = inspect.getsource(self.web.serve)
+        self.assertIn("target=_museum_warmup, args=(cfg, stopping)", src)
 
 
 if __name__ == "__main__":

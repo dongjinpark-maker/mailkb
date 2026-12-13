@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from . import (__version__, actions, config as cfgmod, galaxy, memo as memo_mod,
+               museum,
                promises, report, review, search as search_mod, terms, weekly)
 from .clean import (PRESERVED_MARK, QFOLD_CLOSE, QFOLD_OPEN, add_dark_colors,
                     hide_image_signatures, parse_preserved, preserved_label,
@@ -59,7 +60,8 @@ _RUNNING_MARKERS = ("data-review-running", "data-aisearch-running",
                     "data-sync-running", "data-weekly-running",
                     "data-ask-running", "data-dossier-running",
                     "data-kn-running", "data-diag-running",
-                    "data-pdiag-running", "data-aitest-running")
+                    "data-pdiag-running", "data-aitest-running",
+                    "data-museum-running")
 
 
 def _new_job(**extra) -> dict:
@@ -188,6 +190,21 @@ _diag_lock = threading.Lock()
 # 스레드 서버가 그동안 멈춘다.
 _aitest_job = _new_job(rows=None, at="")
 _aitest_lock = threading.Lock()
+
+# 사라진 단어 박물관의 집계 잡(단일, 2026-12-13) — AI 가 아니다. 전 기간 본문을
+# 토큰화하는 일이라(메일 5만 통이면 십수 초) 요청 스레드에서 돌리면 단일 스레드
+# 서버가 그동안 멈춘다. 요청은 읽기만 하고(불변식 9), 쓰기는 이 잡이 자기 Store 로 한다.
+#   fin — 끝나면 켜지는 Event. 요청은 잠깐만 기다렸다가 못 끝났으면 진행 화면을 낸다.
+#
+# **앱을 켜면 미리 세어 둔다**(_museum_warmup). 처음 세기는 메일 5만 통에 30초쯤 걸리는
+# 한 번뿐인 일인데, 그것을 박물관을 처음 여는 순간에 시키면 그 30초를 진행 화면 앞에서
+# 보낸다. 세는 속도 자체는 줄이지 못했다 — 낱말 쪼개기를 다시 짜고(공백 단위로 기억하기,
+# 전 기간을 한 번만 읽기) 같은 조건에서 번갈아 재 보니 1.1~1.3배였다. 시간의 대부분이
+# 처음 보는 낱말 꼴(조사가 붙은 수십만 가지)을 하나씩 어간으로 바꾸는 데 들어서다.
+# 그래서 일을 줄이는 대신 **앞당겼다**. 끄려면 config.toml 의 [museum] precount = false.
+_MUSEUM_WARMUP_S = 15       # 서버가 뜨고 이만큼 뒤에 — 첫 화면과 시작 동기화를 먼저 보낸다
+_museum_job = _new_job(done=0, total=0, fin=None)
+_museum_lock = threading.Lock()
 
 # 원격 이미지(2026-08-15) — **서버는 받아오지 않는다.** 저장 HTML 에는
 # data-blocked-src 로 URL 만 남아 있고, 사용자가 [위험을 감수하고 보기]를 누르면
@@ -2356,7 +2373,8 @@ def _page(title: str, inner: str, theme: str = "light",
 
 def _page_wide(title: str, inner: str, extra_css: str = "",
                script_src: str | None = None, active: str | None = None,
-               theme: str = "light", skin: str = _DEFAULT_SKIN) -> str:
+               theme: str = "light", skin: str = _DEFAULT_SKIN,
+               refresh: int | None = None) -> str:
     """상단 nav 셸 + 전폭 단일 컬럼 페이지 (좌/우 분할 없음).
 
     통계처럼 좌우 프레임이 필요 없는 화면용 — 헤더(Minerva·홈·메일함…)는 다른
@@ -2366,19 +2384,109 @@ def _page_wide(title: str, inner: str, extra_css: str = "",
     tip = "<div id='tip' role='status'></div>"
     scr = f"<script src='{esc(script_src)}'></script>" if script_src else ""
     return (
-        _head(title, None, extra_css, active=active, theme=theme, skin=skin)
+        _head(title, refresh, extra_css, active=active, theme=theme, skin=skin)
         + f"<main id='right'><div class='inner'>{inner}</div></main>"
         + tip + scr + "</body></html>"
     )
 
 
-def render_stats_page(store, cfg) -> str:
-    """통계 전폭 페이지 — 상단 셸은 다른 메뉴와 통일, 본문만 통계."""
-    inner = report.render_stats(store, cfg)
-    return _page_wide("통계 분석", inner, extra_css=report.CSS,
+def render_stats_page(store, cfg, today: str | None = None) -> str:
+    """통계 전폭 페이지 — 상단 셸은 다른 메뉴와 통일, 본문만 통계.
+
+    맨 아래에 사라진 단어 박물관의 입구(6번 카드)가 붙는다. 메일이 없으면 안 붙는다.
+    """
+    today = today or date.today().isoformat()
+    inner = report.render_stats(store, cfg) + museum.entry_card(
+        store, cfg, today, counting=bool(_museum_job["running"]))
+    return _page_wide("통계 분석", inner, extra_css=report.CSS + museum.CSS,
                       script_src="/report.js", active="/stats",
                       theme=cfg.opt("web", "theme", default="light"),
                       skin=cfg.opt("web", "skin", default=_DEFAULT_SKIN))
+
+
+def _run_museum_job(cfg, today: str, fin) -> None:
+    """박물관 집계 잡 — 새 메일의 낱말을 더하고 전시 목록을 맞춘다(museum.refresh)."""
+    err = ""
+    try:
+        store = Store(cfg.db_path, cfg.my_addresses, cfg.my_names, noise=cfg)
+        try:
+            def progress(stage: str, done: int, total: int) -> None:
+                _museum_job.update(stage=stage, done=done, total=total)
+            museum.refresh(store, cfg, today, progress=progress)
+        finally:
+            store.close()
+    except Exception as e:      # 실패는 화면이 그대로 말한다 — 조용히 옛 집계만 보이지 않게
+        err = " ".join(str(e).split())[:160] or type(e).__name__
+    with _museum_lock:
+        _museum_job.update(running=False, error=err)
+    fin.set()
+
+
+def _museum_sync(store, cfg, today: str, wait: float = 1.5) -> None:
+    """박물관 집계가 뒤처졌으면 배경 잡으로 맞춘다 — **요청 스레드는 쓰지 않는다.**
+
+    새 메일 몇 통을 더하는 것은 금방 끝나므로 wait 초만 기다린다. 그 안에 끝나면
+    이번 화면이 곧 최신이고, 못 끝나면(처음 세는 중) 화면이 진행 상태를 낸다.
+    """
+    if museum.is_current(store, cfg, today):
+        return
+    fin = threading.Event()
+    if _job_start(_museum_job, _museum_lock, stage="count", done=0, total=0,
+                  fin=fin) is not None:
+        threading.Thread(target=_run_museum_job, args=(cfg, today, fin),
+                         daemon=True).start()
+    else:
+        fin = _museum_job.get("fin")
+    if fin is not None and wait > 0:
+        fin.wait(wait)
+
+
+def _museum_precount(cfg) -> bool:
+    """박물관 집계를 미리 세어 둘 것인가 — config.toml 의 [museum] precount(기본 켬)."""
+    return bool(cfg.opt("museum", "precount", default=True))
+
+
+def _museum_warmup(cfg, stopping, delay: float | None = None) -> None:
+    """서버가 뜬 뒤 잠깐 기다렸다가 박물관 집계를 배경에서 맞춘다(요청과 무관한 스레드).
+
+    실패해도 여기서는 말하지 않는다 — 말할 화면이 없다. 박물관을 열면 그 요청이 다시
+    시도하고 실패를 화면에 적는다.
+    """
+    if not _museum_precount(cfg):
+        return
+    if stopping.wait(_MUSEUM_WARMUP_S if delay is None else delay):
+        return                          # 그새 서버가 내려갔다
+    try:
+        store = Store(cfg.db_path, cfg.my_addresses, cfg.my_names, noise=cfg)
+        try:
+            _museum_sync(store, cfg, date.today().isoformat(), wait=0)
+        finally:
+            store.close()
+    except Exception:
+        pass
+
+
+def render_museum_page(store, cfg, qs: dict, today: str) -> str:
+    """사라진 단어 박물관(/stats/museum) — 통계에서 여는 전폭 화면. AI 를 부르지 않는다.
+
+    주소가 곧 상태다(?w=낱말 &gone=60|120|365 &sort=recent|peak) — 스크립트 없이도
+    낱말·조건을 누르면 같은 화면이 나온다.
+    """
+    def one(key: str) -> str:
+        return (qs.get(key) or [""])[0]
+    try:
+        gone = int(one("gone") or museum.GONE_DAYS)
+    except ValueError:
+        gone = museum.GONE_DAYS
+    with _museum_lock:
+        job = {k: _museum_job.get(k) for k in ("running", "stage", "done", "total", "error")}
+    inner = museum.render(store, cfg, today, sel=one("w"), gone=gone,
+                          sort=one("sort"), job=job)
+    return _page_wide("사라진 단어 박물관", inner, extra_css=report.CSS + museum.CSS,
+                      script_src="/museum.js", active="/stats",
+                      theme=cfg.opt("web", "theme", default="light"),
+                      skin=cfg.opt("web", "skin", default=_DEFAULT_SKIN),
+                      refresh=2 if "data-museum-running" in inner else None)
 
 
 def render_galaxy_page(cfg) -> str:
@@ -4434,6 +4542,7 @@ _JS_ASSETS = {
     "/app.js": lambda: _APP_JS,           # SPA — 좌/우 셸 문서만
     "/report.js": lambda: report.REPORT_JS,   # 통계 전폭 페이지
     "/galaxy.js": lambda: galaxy.JS,          # 메일 은하(통계 › 다시 보기) 전폭 페이지
+    "/museum.js": lambda: museum.JS,          # 사라진 단어 박물관(통계 › 사라진 단어)
 }
 
 
@@ -10832,7 +10941,19 @@ class _Handler(BaseHTTPRequestHandler):
                 # 다른 메뉴와 동일(Minerva·홈·메일함…). 검토 기간 선택은 없앴다
                 # (2026-08-02) — 창은 절마다 고정이라 ?weeks= 는 무시한다.
                 # 구 북마크가 404 나지 않도록 파라미터는 조용히 버린다.
-                self._send_html(render_stats_page(store, self.cfg))
+                # 박물관 집계가 이미 있으면 새 메일만 더해 입구 카드를 맞춘다(금방
+                # 끝나므로 잠깐 기다린다). 아직 안 셌으면 세기를 깨워만 두고 기다리지
+                # 않는다 — 입구 카드까지 내려가 누를 즈음엔 얼마쯤 세어져 있다.
+                # 미리 세기를 끈 설정([museum] precount = false)이면 깨우지도 않는다.
+                if museum.has_index(store):
+                    _museum_sync(store, self.cfg, today, wait=1.0)
+                elif _museum_precount(self.cfg):
+                    _museum_sync(store, self.cfg, today, wait=0)
+                self._send_html(render_stats_page(store, self.cfg, today))
+                return
+            if path == "/stats/museum":
+                _museum_sync(store, self.cfg, today)
+                self._send_html(render_museum_page(store, self.cfg, qs, today))
                 return
             if path == "/stats/galaxy":
                 self._send_html(render_galaxy_page(self.cfg))
@@ -11360,6 +11481,7 @@ def serve(cfg, port: int = 8765,
         _note(f"앱 창 모드 — 창을 닫으면 최대 {_app_close_sec()}초 뒤 서버가 끝납니다")
         threading.Thread(target=_watch_app_pages, args=(httpd, stopping),
                          daemon=True).start()
+    threading.Thread(target=_museum_warmup, args=(cfg, stopping), daemon=True).start()
     interrupted = False
     try:
         httpd.serve_forever()
