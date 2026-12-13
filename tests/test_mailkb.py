@@ -9023,6 +9023,41 @@ class TestPeopleDossierAI(unittest.TestCase):
                 seen[node.name] = node.lineno
         self.assertEqual(dups, [], "최상위 정의가 중복됐다 — 뒤의 것만 살아 있다")
 
+    def test_demo_home_never_reads_the_real_mailbox(self):
+        # 데모 홈의 `source` 는 fake 여야 한다. README 는 `sync --source fake` 로 넣으라고
+        # 하지만 **웹의 배경 동기화는 설정의 source 를 쓴다**(web._do_sync) — 이 값이
+        # outlook 이면 Outlook 이 깔린 PC 에서 데모를 띄우는 것만으로 실제 메일이 데모
+        # DB 에 섞인다(2026-12-13 문서 대조에서 발견, 그때까지 init 템플릿 값 그대로였다).
+        import tomllib
+        root = Path(__file__).resolve().parent.parent
+        data = tomllib.loads((root / "demo" / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(data.get("source"), "fake")
+        # fake 로 배경 동기화가 돌아도 같은 메일이 다시 쌓이지 않는다(날짜가 밀려도)
+        from datetime import datetime as _dt, timedelta as _td
+        from mailkb import config as _config
+        from mailkb.sources import fake as _fake
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shutil.copy(root / "demo" / "config.toml", home / "config.toml")
+            cfg = _config.load(home)
+            self.assertEqual(cfg.source, "fake")
+            store = Store(cfg.db_path, cfg.my_addresses, cfg.my_names, noise=cfg)
+            try:
+                web._do_sync(store, cfg)
+                n = store.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                self.assertGreater(n, 200)
+
+                class _Later(_dt):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return _dt.now() + _td(days=2)
+                with mock.patch.object(_fake, "datetime", _Later):
+                    web._do_sync(store, cfg)
+                self.assertEqual(
+                    store.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], n)
+            finally:
+                store.close()
+
     def test_review_ai_layer_no_longer_touches_dossiers(self):
         # 인물 요약은 인물 화면 버튼으로 분리됐다 — 회고 파이프라인에 없다
         self.assertFalse(hasattr(distill, "refresh_people_dossiers"))

@@ -8,7 +8,7 @@ my_addresses = ["dohyun.kim@nurisoft.co.kr", "dhkim@nurisoft.co.kr"]
 my_names = ["김도현"]
 
 # 기본 소스: outlook(회사 PC, 클래식 Outlook COM) | fake(데모)
-source = "outlook"
+source = "fake"
 
 [filters]
 # 이 문자열이 발신 주소에 포함되면 노이즈(공지/자동발송)로 분류
